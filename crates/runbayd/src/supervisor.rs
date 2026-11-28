@@ -9,7 +9,7 @@ use crate::models::{
     RunEvent, RunRecord, RunState, SubmitRunRequest,
 };
 use crate::runtime_pool::{
-    cluster_key, QueueDepth, RuntimePoolScheduler, ShadowConfig, SubmitMeta,
+    cluster_key, dispatch_allowed, QueueDepth, RuntimePoolScheduler, ShadowConfig, SubmitMeta,
 };
 use crate::store::DaemonStore;
 use anyhow::{anyhow, bail, Context, Result};
@@ -101,6 +101,27 @@ struct GatewayTokenGuard {
 impl Drop for GatewayTokenGuard {
     fn drop(&mut self) {
         self.gateway.revoke_run_token(&self.token);
+    }
+}
+
+/// RAII guard releasing the dedicated bwrap parent thread when the run leaves
+/// scope (normal completion, error, cancel, timeout, or panic).
+///
+/// `bwrap --die-with-parent` arms `PR_SET_PDEATHSIG` against the *spawning
+/// thread*. A Tokio `spawn_blocking` worker is reclaimed after 10s idle
+/// (`KEEP_ALIVE`), which SIGKILLs every sandbox whose run outlives 10s. A
+/// dedicated OS thread held until the run finalizes keeps the parent alive for
+/// the whole run. A daemon crash still kills all threads, so the safety net of
+/// `--die-with-parent` is preserved.
+struct SpawnParentGuard {
+    release: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for SpawnParentGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
     }
 }
 
@@ -347,15 +368,20 @@ impl DaemonSupervisor {
     }
 
     fn ensure_mvcc_store(&self, agent: &AgentRecord) -> Result<Arc<MVCCWorkspaceStore>> {
-        if let Some(existing) = self.mvcc_stores.lock().get(&agent.agent_id).cloned() {
-            return Ok(existing);
+        // Hold the cache lock across construction. `MVCCWorkspaceStore::new`
+        // destructively resets its base dir (remove_dir_all + clone), so two
+        // concurrent first submits for the same agent would otherwise race:
+        // one wipes the directory the other is cloning into, producing
+        // `Directory not empty` / `File exists` / `No such file` on POST /run.
+        // First-use work is local filesystem IO and happens once per agent,
+        // so serializing it is cheap.
+        let mut map = self.mvcc_stores.lock();
+        if let Some(existing) = map.get(&agent.agent_id) {
+            return Ok(Arc::clone(existing));
         }
         let store = MVCCWorkspaceStore::new(&agent.mvcc_dir, &agent.workspace_dir)?;
-        let mut map = self.mvcc_stores.lock();
-        let entry = map
-            .entry(agent.agent_id.clone())
-            .or_insert_with(|| Arc::clone(&store));
-        Ok(Arc::clone(entry))
+        map.insert(agent.agent_id.clone(), Arc::clone(&store));
+        Ok(store)
     }
 
     fn agent_broadcaster(&self, agent_id: &str) -> broadcast::Sender<RunEvent> {
@@ -614,9 +640,9 @@ impl DaemonSupervisor {
         } else {
             self.config.max_concurrent_runs as f64
         };
-        let decision = self
-            .runtime_pool
-            .register_submit(meta.clone(), depth, cap, now);
+        let decision =
+            self.runtime_pool
+                .register_submit(meta.clone(), depth, cap, now, active_mode);
 
         if active_mode && decision.decision == "reject" {
             drop(queue_guard);
@@ -906,12 +932,18 @@ impl DaemonSupervisor {
                 }
             }
         };
-        let permit = ticket.permit;
-        // Any early return from here on frees the slot (affinity memory kept).
-        let _slot_guard = SlotGuard::new(Arc::clone(&self.dispatch), ticket.slot_id);
+        // The guard owns both the concurrency permit and the slot. On drop it
+        // releases the permit first, returns the slot, then wakes dispatch —
+        // so a queued run starts immediately instead of after the 200 ms tick.
+        let mut slot_guard = SlotGuard::new(
+            Arc::clone(&self.dispatch),
+            ticket.slot_id,
+            ticket.permit,
+            Arc::clone(&self.dispatch_notify),
+        );
 
         if active.cancel_token.is_cancelled() {
-            drop(permit);
+            slot_guard.release_permit();
             self.finalize_run(
                 &mut run,
                 &active,
@@ -942,7 +974,7 @@ impl DaemonSupervisor {
         let lease = match mvcc.pin_snapshot(Some(run.workspace_rev)) {
             Ok(l) => l,
             Err(e) => {
-                drop(permit);
+                slot_guard.release_permit();
                 self.finalize_run(
                     &mut run,
                     &active,
@@ -959,7 +991,7 @@ impl DaemonSupervisor {
             Ok((mut handles, _elapsed)) if !handles.is_empty() => handles.remove(0),
             Ok(_) => {
                 drop(lease);
-                drop(permit);
+                slot_guard.release_permit();
                 self.finalize_run(
                     &mut run,
                     &active,
@@ -973,7 +1005,7 @@ impl DaemonSupervisor {
             }
             Err(e) => {
                 drop(lease);
-                drop(permit);
+                slot_guard.release_permit();
                 self.finalize_run(
                     &mut run,
                     &active,
@@ -1020,7 +1052,7 @@ impl DaemonSupervisor {
                 mvcc.abort_branch(&branch.branch_id, "launch_prepare_failed");
                 drop(gw_guard);
                 drop(lease);
-                drop(permit);
+                slot_guard.release_permit();
                 self.finalize_run(
                     &mut run,
                     &active,
@@ -1053,25 +1085,60 @@ impl DaemonSupervisor {
             .cgroup
             .as_ref()
             .map(|group| group.limits);
-        let launch = tokio::task::spawn_blocking(move || {
-            let sandbox = LocalOsSandbox::new(pool_root, &[control_token_dir]);
-            sandbox
-                .check_available()
-                .map_err(|e| ("sandbox_unavailable", e))?;
-            let child = sandbox
-                .spawn_async(&prepared.command, &workspace, &prepared.sandbox_opts)
-                .map_err(|e| ("spawn_failed", e))?;
-            Ok((child, sandbox.gateway_transport()))
-        })
-        .await
-        .unwrap_or_else(|e| Err(("spawn_failed", e.into())));
+        // L1: bwrap's --die-with-parent uses PR_SET_PDEATHSIG, which fires when
+        // the *spawning thread* exits. A Tokio `spawn_blocking` worker is
+        // reclaimed by the blocking pool after 10s idle, killing any sandbox
+        // whose run outlives 10s. Spawn on a dedicated OS thread and hold it
+        // until the run finalizes (SpawnParentGuard), so the parent stays alive
+        // for the whole run without weakening --die-with-parent.
+        let (launch_tx, launch_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        // `spawn_async` uses `tokio::process::Command::spawn`, which registers
+        // child IO with the current reactor. A plain OS thread has no runtime
+        // context, so carry the handle in and `enter()` it for the whole thread
+        // lifetime. Without this, every launch panics with "there is no reactor
+        // running" and the run fails before bwrap is ever started.
+        let runtime_handle = tokio::runtime::Handle::current();
+        let spawn_result = std::thread::Builder::new()
+            .name("runbay-bwrap-parent".to_owned())
+            .spawn(move || {
+                let _rt_guard = runtime_handle.enter();
+                let sandbox = LocalOsSandbox::new(pool_root, &[control_token_dir]);
+                let launched: Result<_, (&'static str, anyhow::Error)> = (|| {
+                    sandbox
+                        .check_available()
+                        .map_err(|e| ("sandbox_unavailable", e))?;
+                    let child = sandbox
+                        .spawn_async(&prepared.command, &workspace, &prepared.sandbox_opts)
+                        .map_err(|e| ("spawn_failed", e))?;
+                    Ok((child, sandbox.gateway_transport()))
+                })();
+                let alive = launched.is_ok();
+                let _ = launch_tx.send(launched);
+                // Only the successful-spawn path has a bwrap child depending on
+                // this thread. Block here (not in the Tokio pool) until the
+                // supervisor finalizes the run and drops SpawnParentGuard.
+                if alive {
+                    let _ = release_rx.blocking_recv();
+                }
+            });
+        // Ensure the guard is dropped on every path after launch, including the
+        // spawn-error early return below. If thread creation itself fails,
+        // launch_rx resolves with Err and no child ever existed.
+        let _spawn_parent = SpawnParentGuard {
+            release: spawn_result.ok().map(|_| release_tx),
+        };
+        let launch = match launch_rx.await {
+            Ok(result) => result,
+            Err(e) => Err(("spawn_failed", anyhow::Error::from(e))),
+        };
         let (mut sandboxed, transport) = match launch {
             Ok(value) => value,
             Err((code, error)) => {
                 mvcc.abort_branch(&branch.branch_id, code);
                 drop(gw_guard);
                 drop(lease);
-                drop(permit);
+                slot_guard.release_permit();
                 self.finalize_run(
                     &mut run,
                     &active,
@@ -1256,7 +1323,7 @@ impl DaemonSupervisor {
         };
 
         drop(lease);
-        drop(permit);
+        slot_guard.release_permit();
 
         self.finalize_run(
             &mut run,
@@ -1312,8 +1379,22 @@ impl DaemonSupervisor {
             }
         }
 
-        // Fill free slots while permits are available.
+        // Fill free slots while permits are available AND the AIMD logical
+        // cap still admits work. The physical semaphore alone is not enough:
+        // a lowered cap must throttle real concurrency in Active mode.
+        // Reserved-bg slots keep their priority inside `pick_best`, but share
+        // the same cap — a fairness reservation is not a cap bypass.
+        let effective_cap = if active_mode {
+            self.runtime_pool.aimd_cap()
+        } else {
+            self.config.max_concurrent_runs as f64
+        };
+        let min_cap = self.runtime_pool.config().aimd_min_cap();
         loop {
+            let in_flight = self
+                .config
+                .max_concurrent_runs
+                .saturating_sub(self.run_semaphore.available_permits());
             // Take a slot first so slot ring and semaphore stay in lockstep.
             let slot_id = {
                 let mut q = self.dispatch.lock();
@@ -1326,15 +1407,15 @@ impl DaemonSupervisor {
                 }
             };
             let Ok(permit) = self.run_semaphore.clone().try_acquire_owned() else {
-                self.dispatch.lock().release(slot_id);
+                self.dispatch.lock().release_front(slot_id);
                 return;
             };
             let (entry, reason, score) = {
                 let mut q = self.dispatch.lock();
                 let cands = q.candidates();
                 if cands.is_empty() {
-                    q.release(slot_id);
                     drop(permit);
+                    q.release(slot_id);
                     return;
                 }
                 let slot_ctx = q.slot_ctx(slot_id);
@@ -1347,10 +1428,33 @@ impl DaemonSupervisor {
                     Some((0, "normal", 0.0))
                 };
                 let Some((idx, reason, score)) = picked else {
-                    q.release(slot_id);
                     drop(permit);
+                    q.release(slot_id);
                     return;
                 };
+
+                // L2: the AIMD cap is a *soft* rate gate; the starvation ceiling
+                // and reserved bg slice are *hard* fairness guarantees (design
+                // §4.4). Checking the cap before pick_best used to short-circuit
+                // every dispatch once in_flight >= cap, so `ceiling`,
+                // `bg_reserved` and `expiry_escalation` could never fire under
+                // overload. Evaluate the cap AFTER picking, and let a forced
+                // guardrail reason bypass it (see `dispatch_allowed`). The
+                // check stays inside this lock so `idx` cannot go stale.
+                if !dispatch_allowed(
+                    active_mode,
+                    in_flight,
+                    effective_cap,
+                    min_cap,
+                    self.config.max_concurrent_runs,
+                    reason,
+                ) {
+                    drop(permit);
+                    // Restore the slot to the head of the free ring: a vetoed
+                    // pop must not rotate the reserved-bg slot out of position.
+                    q.release_front(slot_id);
+                    return;
+                }
                 let entry = q.take(idx);
                 q.assign(slot_id, &entry);
                 (entry, reason, score)

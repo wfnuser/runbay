@@ -20,7 +20,7 @@
 
 | policy | rescue rate % | starved (>45s) | FG p95 JCT s | BG max wait s | hit rate % | cost units | warm reuse % | throughput/min |
 |---|---|---|---|---|---|---|---|---|
-| session_guarded_dual | 99.667 ± 0.480 | 0.050 ± 0.105 | 101.539 ± 2.223 | 40.913 ± 1.045 | 99.857 ± 0.206 | 1455.645 ± 23.019 | 77.666 ± 1.858 | 43.912 ± 0.147 |
+| session_guarded_dual | 99.000 ± 0.891 | 0.000 ± 0.000 | 101.392 ± 2.316 | 40.765 ± 1.058 | 99.571 ± 0.382 | 1476.050 ± 33.125 | 77.792 ± 1.514 | 43.891 ± 0.153 |
 
 ### semantics: renewal
 
@@ -35,7 +35,7 @@
 
 | policy | rescue rate % | starved (>45s) | FG p95 JCT s | BG max wait s | hit rate % | cost units | warm reuse % | throughput/min |
 |---|---|---|---|---|---|---|---|---|
-| session_guarded_dual | 99.834 ± 0.348 | 0.000 ± 0.000 | 88.022 ± 3.143 | 30.719 ± 0.729 | 99.929 ± 0.150 | 755.895 ± 17.909 | 75.874 ± 1.342 | 46.653 ± 0.114 |
+| session_guarded_dual | 99.667 ± 0.480 | 0.000 ± 0.000 | 88.108 ± 3.162 | 30.728 ± 0.753 | 99.857 ± 0.206 | 764.365 ± 17.620 | 75.999 ± 1.231 | 46.657 ± 0.101 |
 
 ## Regime: overload
 
@@ -52,7 +52,7 @@
 
 | policy | rescue rate % | starved (>45s) | FG p95 JCT s | BG max wait s | hit rate % | cost units | warm reuse % | throughput/min |
 |---|---|---|---|---|---|---|---|---|
-| session_guarded_dual | 83.334 ± 3.037 | 6.300 ± 0.730 | 130.470 ± 2.867 | 65.805 ± 2.569 | 92.858 ± 1.301 | 2028.420 ± 126.930 | 76.333 ± 1.365 | 42.466 ± 0.332 |
+| session_guarded_dual | 85.333 ± 2.697 | 6.950 ± 0.838 | 128.525 ± 2.449 | 67.324 ± 3.252 | 93.715 ± 1.155 | 1951.590 ± 119.796 | 76.416 ± 1.125 | 42.605 ± 0.298 |
 
 ### semantics: renewal
 
@@ -67,7 +67,7 @@
 
 | policy | rescue rate % | starved (>45s) | FG p95 JCT s | BG max wait s | hit rate % | cost units | warm reuse % | throughput/min |
 |---|---|---|---|---|---|---|---|---|
-| session_guarded_dual | 100.000 ± 0.000 | 0.000 ± 0.000 | 114.410 ± 2.115 | 34.666 ± 1.022 | 100.000 ± 0.000 | 712.565 ± 10.985 | 81.209 ± 0.795 | 47.034 ± 0.125 |
+| session_guarded_dual | 100.000 ± 0.000 | 0.000 ± 0.000 | 113.970 ± 1.982 | 34.821 ± 1.039 | 100.000 ± 0.000 | 712.725 ± 10.899 | 81.042 ± 1.117 | 47.005 ± 0.135 |
 
 ## Acceptance (session_guarded_dual, renewal_guarded, overload)
 

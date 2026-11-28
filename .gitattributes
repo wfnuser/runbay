@@ -1,0 +1,2 @@
+# Shell scripts must be checked out with LF endings; CRLF breaks bash under WSL/Linux.
+*.sh text eol=lf

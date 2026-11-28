@@ -405,12 +405,54 @@ impl AimdController {
     }
 }
 
+/// Whether the AIMD logical cap admits one more *live* dispatch.
+///
+/// The physical semaphore is sized at `max_concurrent_runs`; in Active mode
+/// the AIMD watermark must be enforced on top of it. Without this gate a
+/// lowered cap only changes the ledger column while real concurrency keeps
+/// running at the physical maximum. Shadow returns `true` unconditionally so
+/// calibration is never intervened by the controller.
+pub(crate) fn aimd_admit_dispatch(
+    active_mode: bool,
+    in_flight: usize,
+    cap: f64,
+    min_cap: f64,
+    max_concurrent: usize,
+) -> bool {
+    if !active_mode {
+        return true;
+    }
+    // `aimd_cap()` is already floored by `min_cap` inside the controller;
+    // reapply it here so callers cannot accidentally use an unfloored sample.
+    let effective = cap.max(min_cap).min(max_concurrent as f64).max(1.0);
+    (in_flight as f64) < effective
+}
+
+/// Whether a picked dispatch may proceed. Hard fairness guardrails (design
+/// §4.4) override the soft AIMD rate gate: when the arbitration tier is a
+/// starvation ceiling, the reserved background slice, or an expired-defer
+/// escalation, the dispatch must run even with `in_flight >= cap`. Without
+/// this, the cap short-circuits every dispatch before `pick_best` can select a
+/// guardrail tier, so those guarantees never fire under overload.
+pub(crate) fn dispatch_allowed(
+    active_mode: bool,
+    in_flight: usize,
+    cap: f64,
+    min_cap: f64,
+    max_concurrent: usize,
+    reason: &str,
+) -> bool {
+    let guardrail_forced = matches!(reason, "ceiling" | "bg_reserved" | "expiry_escalation");
+    guardrail_forced || aimd_admit_dispatch(active_mode, in_flight, cap, min_cap, max_concurrent)
+}
+
 /// What the scheduler *would* do — logged, never enforced in P3a.
 #[derive(Debug, Clone, Copy)]
 pub struct ShadowDecision {
     /// "admit" | "defer" | "reject"
     pub decision: &'static str,
-    /// "normal" | "rescue_window" | "budget_reject" | "queue_full"
+    /// "normal" | "rescue_window" | "capacity_wait" | "budget_reject"
+    /// | "queue_full" | "aimd_floor"
     pub reason: &'static str,
     pub score: f64,
     pub rem_ttl_pred: Option<f64>,
@@ -500,12 +542,19 @@ impl RuntimePoolScheduler {
     }
 
     /// Record a submit; returns the shadow decision (which is also logged).
+    ///
+    /// `enforced` is the daemon's Active-mode flag. A `reject` in Shadow mode
+    /// is advisory only — the run still executes — so its attribution state
+    /// must be kept, otherwise `register_run_token` / `on_gateway_call` /
+    /// `finalize_run` all miss it and silently drop gateway telemetry plus
+    /// the actual ledger row during calibration.
     pub fn register_submit(
         &self,
         mut meta: SubmitMeta,
         depth: QueueDepth,
         cap: f64,
         now: f64,
+        enforced: bool,
     ) -> ShadowDecision {
         self.cache.lock().note_activity(&meta.cluster_id, now);
         *self
@@ -532,9 +581,11 @@ impl RuntimePoolScheduler {
         if decision.decision == "defer" {
             self.deferred_at.lock().insert(meta.run_id.clone(), now);
         }
-        if decision.decision == "reject" {
-            // No run will ever finalize — drop attribution state eagerly so a
-            // burst of rejections cannot leak map entries.
+        // Only an *enforced* reject means no run will ever start. In Shadow
+        // mode the decision is logged but the run proceeds, so releasing the
+        // cluster slot here would corrupt `expected_reuse` for later runs.
+        let rejected = enforced && decision.decision == "reject";
+        if rejected {
             self.cache.lock().note_activity(&meta.cluster_id, now);
             if let Some(c) = self.inflight_by_cluster.lock().get_mut(&meta.cluster_id) {
                 *c = c.saturating_sub(1);
@@ -558,7 +609,7 @@ impl RuntimePoolScheduler {
             deferred: depth.deferred,
             defer_until: decision.defer_until,
         });
-        if decision.decision != "reject" {
+        if !rejected {
             if rescuable {
                 self.rescue_candidates.fetch_add(1, Ordering::Relaxed);
             }
@@ -576,7 +627,7 @@ impl RuntimePoolScheduler {
         now: f64,
     ) -> ShadowDecision {
         let est_service = self.est_service_now();
-        let est_wait_pred = self.estimate_wait(depth);
+        let est_wait_pred = self.estimate_wait(depth, cap);
         let rem_ttl_pred = self.cache.lock().rem_ttl(&meta.cluster_id, now);
         let window = self.cfg.rescue_window_s();
         let rescuable = matches!(rem_ttl_pred, Some(r) if r > 0.0
@@ -649,9 +700,16 @@ impl RuntimePoolScheduler {
                 defer_until: None,
             };
         }
+        // AIMD gate closed and neither the floor coin nor a rescue defer
+        // applies: queue the run instead of returning a user-visible 429.
+        // The budget check at the top of `evaluate` has already proven that
+        // `est_wait_pred + est_service` fits the caller's deadline, so waiting
+        // here is the promised behaviour. `defer_until` stays None on purpose:
+        // a deadline would turn into `expiry_escalation` in `pick_best`, which
+        // bypasses the soft AIMD cap and would defeat the rate gate entirely.
         ShadowDecision {
-            decision: "admit",
-            reason: "normal",
+            decision: "defer",
+            reason: "capacity_wait",
             score,
             rem_ttl_pred,
             est_wait_pred,
@@ -662,17 +720,23 @@ impl RuntimePoolScheduler {
 
     /// `score_job_v2` with a neutral worker (no affinity at submit time).
     fn score(&self, meta: &SubmitMeta, now: f64, rem_ttl: Option<f64>) -> f64 {
-        self.score_with(meta, now, rem_ttl, None)
+        self.score_with(meta, now, rem_ttl, None, meta.submitted_at)
     }
 
     /// Online scoring against a concrete worker-slot affinity context
     /// (design §4.2: worker's last tenant/rev/session).
+    ///
+    /// `arrival_s` must be the job's real arrival time: submit-time scoring
+    /// uses `meta.submitted_at`, dispatch-time scoring uses `c.enqueued_at`.
+    /// Passing `now` here would make `score_job_v2`'s `wait` always zero and
+    /// silently disable interactive/background aging and affinity break.
     fn score_with(
         &self,
         meta: &SubmitMeta,
         now: f64,
         rem_ttl: Option<f64>,
         slot: Option<&SlotCtx>,
+        arrival_s: f64,
     ) -> f64 {
         let job = ScheduledJob {
             job_id: meta.run_id.clone(),
@@ -683,7 +747,7 @@ impl RuntimePoolScheduler {
             } else {
                 JobPriority::Interactive
             },
-            arrival_s: now,
+            arrival_s,
             required_rev: meta.rev as usize,
             prefix_tokens: meta.prompt_tokens_est,
             last_cache_hit_s: None,
@@ -771,12 +835,21 @@ impl RuntimePoolScheduler {
             } else if is_bg(c) && wait >= self.guardrails.starvation_ceiling_s {
                 (1000.0, "ceiling")
             } else if restrict_to_bg {
-                (self.score_with(&c.meta, now, rem, slot), "bg_reserved")
+                (
+                    self.score_with(&c.meta, now, rem, slot, c.enqueued_at),
+                    "bg_reserved",
+                )
             } else if rescuable {
-                (self.score_with(&c.meta, now, rem, slot), "rescue_window")
+                (
+                    self.score_with(&c.meta, now, rem, slot, c.enqueued_at),
+                    "rescue_window",
+                )
             } else {
                 let _ = c.from_defer; // deferred-but-early picks score normally
-                (self.score_with(&c.meta, now, rem, slot), "normal")
+                (
+                    self.score_with(&c.meta, now, rem, slot, c.enqueued_at),
+                    "normal",
+                )
             };
 
             let better = match &best {
@@ -1014,8 +1087,14 @@ impl RuntimePoolScheduler {
         }
     }
 
-    fn estimate_wait(&self, depth: QueueDepth) -> f64 {
-        self.est_service_now() * depth.queued as f64
+    /// Queue wait forecast. Deferred runs re-enter the queue, and the drain
+    /// rate is the *effective logical concurrency* (AIMD cap clamped to the
+    /// physical maximum) — not a single worker. Using `queued` alone and no
+    /// concurrency divisor made the wait estimate too optimistic exactly
+    /// when AIMD closed the gate.
+    fn estimate_wait(&self, depth: QueueDepth, cap: f64) -> f64 {
+        let concurrency = cap.max(1.0).min(self.cfg.max_concurrent_runs as f64);
+        self.est_service_now() * (depth.queued + depth.deferred) as f64 / concurrency
     }
 
     /// P3c live metrics snapshot — **global aggregates only** (§4.6: a
@@ -1144,6 +1223,7 @@ mod tests {
             },
             3.0,
             1000.0,
+            true,
         );
         assert_eq!(d.decision, "defer");
         assert_eq!(d.reason, "rescue_window");
@@ -1164,6 +1244,7 @@ mod tests {
             },
             3.0,
             1000.0,
+            true,
         );
         assert_eq!(d.decision, "reject");
         assert_eq!(d.reason, "budget_reject");
@@ -1182,6 +1263,7 @@ mod tests {
             },
             3.0,
             1000.0,
+            true,
         );
         assert_eq!(d.decision, "admit");
     }
@@ -1220,6 +1302,7 @@ mod tests {
             },
             3.0,
             1000.0,
+            true,
         );
         p.finalize_run(
             "run_5",
@@ -1345,6 +1428,42 @@ mod tests {
     }
 
     #[test]
+    fn online_wait_time_aging_changes_dispatch_order() {
+        let dir = std::env::temp_dir().join(format!("rb_pool_aging_{}", std::process::id()));
+        let p = RuntimePoolScheduler::open(&dir, ShadowConfig::default()).unwrap();
+        let now = 5000.0;
+
+        // Interactive: a job that waited 30s must outrank one that waited 1s.
+        let fresh = cand("fg_fresh", "interactive", now - 1.0, false, None);
+        let stale = cand("fg_stale", "interactive", now - 30.0, false, None);
+        let (idx, _, score) = p.pick_best(&[fresh, stale], now, None, false).unwrap();
+        assert_eq!(idx, 1, "older interactive job must win under aging");
+        assert!(
+            (score - 160.0).abs() < 1e-6,
+            "wait=30s must score 100+30*2, got {score}"
+        );
+
+        // Background: aging below the starvation ceiling still changes order.
+        let bg_fresh = cand("bg_fresh", "background", now - 5.0, false, None);
+        let bg_stale = cand("bg_stale", "background", now - 25.0, false, None);
+        let (idx2, _, score2) = p
+            .pick_best(&[bg_fresh, bg_stale], now, None, false)
+            .unwrap();
+        assert_eq!(idx2, 1, "older background job must win under aging");
+        assert!(
+            score2 > 100.0,
+            "background wait must inflate score, got {score2}"
+        );
+
+        // Direct check: identical meta, only arrival_s differs.
+        let m = meta("fg_direct", "c_direct", "interactive", 1_000);
+        let s_now = p.score_with(&m, now, None, None, now);
+        let s_old = p.score_with(&m, now, None, None, now - 30.0);
+        assert_eq!(s_now, 100.0);
+        assert_eq!(s_old, 160.0);
+    }
+
+    #[test]
     fn aimd_decreases_under_congestion_and_recovers_without_oscillation() {
         let cfg = ShadowConfig {
             max_concurrent_runs: 8,
@@ -1453,6 +1572,88 @@ mod tests {
     }
 
     #[test]
+    fn aimd_cap_gates_live_dispatch_when_active() {
+        // Shadow never throttles; Active must stop dispatching once the
+        // effective logical cap (floored at min_cap, capped at the physical
+        // maximum) is reached — even while the semaphore still has permits.
+        assert!(aimd_admit_dispatch(false, 100, 1.0, 1.0, 8));
+        assert!(aimd_admit_dispatch(true, 2, 3.0, 1.0, 8));
+        assert!(!aimd_admit_dispatch(true, 3, 3.0, 1.0, 8));
+        // An unfloored sample is clamped to min_cap, not allowed to open the gate.
+        assert!(!aimd_admit_dispatch(true, 1, 0.5, 1.0, 8));
+        assert!(aimd_admit_dispatch(true, 7, 100.0, 1.0, 8));
+        assert!(!aimd_admit_dispatch(true, 8, 100.0, 1.0, 8));
+    }
+
+    #[test]
+    fn hard_guardrails_override_soft_aimd_cap() {
+        // With in_flight at the physical maximum and the cap throttled to the
+        // floor, an ordinary dispatch is blocked but every forced fairness
+        // tier must still proceed. This is the L2 regression: before the fix
+        // the cap was checked before pick_best, so none of these reasons could
+        // ever be selected once the gate closed.
+        assert!(!dispatch_allowed(true, 4, 2.0, 2.0, 4, "normal"));
+        assert!(!dispatch_allowed(true, 4, 2.0, 2.0, 4, "rescue_window"));
+        for reason in ["ceiling", "bg_reserved", "expiry_escalation"] {
+            assert!(
+                dispatch_allowed(true, 4, 2.0, 2.0, 4, reason),
+                "guardrail {reason} must bypass the AIMD cap"
+            );
+        }
+        // Shadow mode never throttles, with or without a forced reason.
+        assert!(dispatch_allowed(false, 4, 2.0, 2.0, 4, "normal"));
+    }
+
+    #[test]
+    fn aimd_cap_defers_at_admission_and_wait_counts_deferred() {
+        let p = pool();
+        let m = meta("run_aimd_cap_gate", "c_cap", "interactive", 100);
+        assert!(!admit_floor_pass(&m.run_id, p.cfg.admit_floor_prob));
+
+        // Gate open → normal admit.
+        let open = p.evaluate(
+            &m,
+            QueueDepth {
+                in_flight: 1,
+                queued: 2,
+                deferred: 1,
+            },
+            2.0,
+            1000.0,
+        );
+        assert_eq!((open.decision, open.reason), ("admit", "normal"));
+
+        // Gate closed, no floor coin, non-rescuable → defer with no escalation
+        // deadline. The run waits in the queue instead of returning 429, but
+        // `defer_until: None` keeps `expiry_escalation` from bypassing the cap.
+        let closed = p.evaluate(
+            &m,
+            QueueDepth {
+                in_flight: 3,
+                queued: 2,
+                deferred: 1,
+            },
+            2.0,
+            1000.0,
+        );
+        assert_eq!((closed.decision, closed.reason), ("defer", "capacity_wait"));
+        assert!(closed.defer_until.is_none());
+
+        // Wait forecast counts deferred runs and drains at effective cap.
+        let depth = QueueDepth {
+            in_flight: 0,
+            queued: 10,
+            deferred: 5,
+        };
+        let w_wide = p.estimate_wait(depth, 8.0);
+        let w_tight = p.estimate_wait(depth, 2.0);
+        let service = p.est_service_now();
+        assert!((w_wide - service * 15.0 / 8.0).abs() < 1e-9);
+        assert!((w_tight - service * 15.0 / 2.0).abs() < 1e-9);
+        assert!(w_tight > w_wide);
+    }
+
+    #[test]
     fn reject_cleans_state_and_defer_tracks_wait() {
         let p = pool();
         // Reject under a tight budget → no submit state leaks.
@@ -1467,6 +1668,7 @@ mod tests {
             },
             3.0,
             1000.0,
+            true,
         );
         assert!(
             p.submits.lock().is_empty(),
@@ -1495,6 +1697,7 @@ mod tests {
             },
             3.0,
             1000.0,
+            true,
         );
         assert_eq!(d.decision, "defer");
         p2.finalize_run("run_dw", Some(1012.0), "succeeded", None, 1030.0);
@@ -1505,6 +1708,44 @@ mod tests {
             raw.contains("\"defer_wait_actual\":12"),
             "defer wait must be recorded: {raw}"
         );
+    }
+
+    #[test]
+    fn shadow_reject_keeps_attribution_and_writes_actual_row() {
+        let dir = std::env::temp_dir().join(format!("rb_shadow_rj_{}", std::process::id()));
+        let p = RuntimePoolScheduler::open(&dir, ShadowConfig::default()).unwrap();
+        let mut m = meta("run_shadow_rj", "c_srj", "interactive", 40_000);
+        m.deadline_budget_s = Some(1.0); // forces a reject decision
+        let d = p.register_submit(
+            m,
+            QueueDepth {
+                in_flight: 3,
+                queued: 5,
+                deferred: 0,
+            },
+            3.0,
+            1000.0,
+            false, // Shadow: the decision is logged, not enforced
+        );
+        assert_eq!((d.decision, d.reason), ("reject", "budget_reject"));
+
+        // In Shadow the run still executes, so attribution must survive.
+        assert!(p.submits.lock().contains_key("run_shadow_rj"));
+        assert_eq!(*p.inflight_by_cluster.lock().get("c_srj").unwrap_or(&0), 1);
+
+        p.register_run_token("tok_srj_abcdefgh", "run_shadow_rj");
+        p.on_gateway_call("tok_srj_abcdefgh", 40_000, 38_000, 2000.0, true, 1001.0);
+        p.finalize_run("run_shadow_rj", Some(1002.0), "succeeded", None, 1030.0);
+
+        let raw = std::fs::read_to_string(p.ledger.path()).unwrap();
+        let actual = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|v| v["kind"] == "actual" && v["run_id"] == "run_shadow_rj")
+            .expect("shadow-rejected run must still write an actual row");
+        assert_eq!(actual["cached_tokens_sum"].as_u64(), Some(38_000));
+        assert_eq!(actual["prompt_tokens_sum"].as_u64(), Some(40_000));
+        assert_eq!(actual["actual_hit"].as_bool(), Some(true));
     }
 
     #[test]
@@ -1524,6 +1765,7 @@ mod tests {
             },
             3.0,
             1000.0,
+            true,
         );
         // Candidate counted at submit; hit counted at finalize.
         assert_eq!(p.rescue_candidates.load(Ordering::Relaxed), 1);

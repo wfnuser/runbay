@@ -409,6 +409,32 @@ struct WorkerSlot {
     reserved_bg: bool,
 }
 
+/// Causal cluster-value signal: siblings from the same session that have
+/// already arrived and are still resident at `now_s` (queued or running).
+///
+/// This mirrors the daemon's `inflight_by_cluster - 1` (the run itself is
+/// excluded) and deliberately never looks at jobs with `arrival_s > now_s`.
+/// The old implementation scanned the whole future `jobs` slice to count
+/// arrivals inside `(arrival_s, arrival_s + ttl]`, which gave
+/// `SessionGuardedDual` clairvoyance unavailable to the online scheduler and
+/// to the baseline policies.
+fn inflight_siblings(
+    job: &ScheduledJob,
+    pending: &[ScheduledJob],
+    workers: &[WorkerSlot],
+    now_s: f64,
+) -> f64 {
+    let queued = pending
+        .iter()
+        .filter(|j| j.job_id != job.job_id && j.session_id == job.session_id)
+        .count();
+    let running = workers
+        .iter()
+        .filter(|w| w.free_at > now_s && w.session_id.as_deref() == Some(job.session_id.as_str()))
+        .count();
+    (queued + running) as f64
+}
+
 /// Effective last cache touch for a job under the chosen semantics.
 /// Renewal semantics: a run refreshes the whole session lineage, so the effective
 /// last-hit is the max of the job's own history and the lineage's most recent touch.
@@ -484,27 +510,6 @@ pub fn simulate_with_config(
 
     // Sliding-TTL lineage state (P0): session prefix-cluster last touch time.
     let mut lineage_last_hit: HashMap<String, f64> = HashMap::new();
-    // Session arrival times for cluster-value expected-reuse lookahead.
-    let mut session_arrivals: HashMap<String, Vec<f64>> = HashMap::new();
-    for j in jobs {
-        session_arrivals
-            .entry(j.session_id.clone())
-            .or_default()
-            .push(j.arrival_s);
-    }
-    for v in session_arrivals.values_mut() {
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    }
-    let expected_reuse = |job: &ScheduledJob| -> f64 {
-        session_arrivals
-            .get(&job.session_id)
-            .map(|arr| {
-                let lo = job.arrival_s;
-                let hi = job.arrival_s + job.cache_ttl_s;
-                arr.iter().filter(|&&t| t > lo && t <= hi).count() as f64
-            })
-            .unwrap_or(0.0)
-    };
 
     while remaining_idx < jobs.len() || !pending.is_empty() {
         let w_idx = workers
@@ -576,7 +581,7 @@ pub fn simulate_with_config(
                         ttl_rescue_window_s,
                         min_rescue_prefix_tokens,
                         la,
-                        expected_reuse(a),
+                        inflight_siblings(a, &pending, &workers, now_s),
                         &gcfg,
                     );
                     let sb = score_job_v2(
@@ -590,7 +595,7 @@ pub fn simulate_with_config(
                         ttl_rescue_window_s,
                         min_rescue_prefix_tokens,
                         lb,
-                        expected_reuse(b),
+                        inflight_siblings(b, &pending, &workers, now_s),
                         &gcfg,
                     );
                     sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
@@ -898,6 +903,26 @@ pub fn score_job_v2(
 mod tests {
     use super::*;
 
+    fn mk_job(id: &str, session: &str, arrival: f64, priority: JobPriority) -> ScheduledJob {
+        ScheduledJob {
+            job_id: id.into(),
+            session_id: session.into(),
+            tenant_id: "t".into(),
+            priority,
+            arrival_s: arrival,
+            required_rev: 1,
+            prefix_tokens: 80_000,
+            last_cache_hit_s: Some(-270.0), // rem_ttl = 30s, inside the 35s rescue window
+            cache_ttl_s: 300.0,
+            base_ttft_hit_s: 2.9,
+            base_ttft_miss_s: 5.0,
+            decode_s: 0.6,
+            tool_s: 0.2,
+            workspace_rebuild_s: 0.3,
+            workspace_inc_sync_s: 0.002,
+        }
+    }
+
     #[test]
     fn test_cancel_token_and_guarded_sink() {
         let tok = CancelToken::new();
@@ -990,5 +1015,85 @@ mod tests {
                 r.background.starved_jobs_over_45s
             );
         }
+    }
+
+    #[test]
+    fn test_inflight_siblings_is_causal() {
+        let a = mk_job("a", "s", 0.0, JobPriority::Interactive);
+        let queued_sibling = mk_job("b", "s", 1.0, JobPriority::Interactive);
+        let queued_other = mk_job("c", "other", 1.0, JobPriority::Interactive);
+        let pending = vec![a.clone(), queued_sibling, queued_other];
+        let workers = vec![
+            WorkerSlot {
+                free_at: 30.0, // still running at now_s = 10 -> counts as resident sibling
+                rev: Some(1),
+                tenant_id: Some("t".into()),
+                session_id: Some("s".into()),
+                reserved_bg: false,
+            },
+            WorkerSlot {
+                free_at: 0.0, // already idle -> stale session_id must not count
+                rev: None,
+                tenant_id: None,
+                session_id: Some("s".into()),
+                reserved_bg: false,
+            },
+        ];
+
+        // Self is excluded; queued sibling + running sibling = 2. A future
+        // sibling nowhere in pending/workers is invisible by construction.
+        assert_eq!(inflight_siblings(&a, &pending, &workers, 10.0), 2.0);
+        let _future = mk_job("future", "s", 100.0, JobPriority::Interactive);
+        assert_eq!(inflight_siblings(&a, &pending, &workers, 10.0), 2.0);
+    }
+
+    #[test]
+    fn test_future_arrivals_do_not_change_dispatch_order() {
+        // Two cache-urgent background jobs from different tenants compete for
+        // one worker. `future` shares x's session but arrives at t=100 — under
+        // the old oracle it inflated x's rescue score at t=0 and changed the
+        // first pick; causal evaluation must be identical with/without it.
+        let mut x = mk_job("x", "s", 0.0, JobPriority::Background);
+        x.tenant_id = "tx".into();
+        x.decode_s = 0.5; // short: first pick leaves the other tenant almost unwaited
+        let mut y = mk_job("y", "other", 0.0, JobPriority::Background);
+        y.tenant_id = "ty".into();
+        y.decode_s = 40.0; // long: first pick makes the other tenant wait ~43s
+        let mut future = mk_job("future", "s", 100.0, JobPriority::Background);
+        future.tenant_id = "tz".into();
+
+        let base = vec![x, y];
+        let mut with_future = base.clone();
+        with_future.push(future);
+
+        let cfg = SimConfig::renewal_guarded();
+        let plain = simulate_with_config(
+            &base,
+            PolicyName::SessionGuardedDual,
+            1,
+            12.0,
+            35.0,
+            40_000,
+            &cfg,
+        );
+        let oracle = simulate_with_config(
+            &with_future,
+            PolicyName::SessionGuardedDual,
+            1,
+            12.0,
+            35.0,
+            40_000,
+            &cfg,
+        );
+
+        let bg_wait = |r: &SchedulerPolicyReport, tenant: &str| -> f64 {
+            r.tenant_breakdown
+                .iter()
+                .find(|t| t.tenant_id == tenant)
+                .map(|t| t.bg_max_wait_s)
+                .unwrap_or(-1.0)
+        };
+        assert_eq!(bg_wait(&plain, "tx"), bg_wait(&oracle, "tx"));
+        assert_eq!(bg_wait(&plain, "ty"), bg_wait(&oracle, "ty"));
     }
 }

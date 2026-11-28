@@ -13,7 +13,7 @@
 use crate::runtime_pool::{DispatchCandidate, SubmitMeta};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use tokio::sync::{oneshot, OwnedSemaphorePermit};
+use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit};
 
 /// Handed to a waiting run task when the dispatcher picks it.
 pub struct DispatchTicket {
@@ -196,6 +196,20 @@ impl DispatchQueue {
         }
     }
 
+    /// Release a slot that was popped but not actually used (e.g. the AIMD cap
+    /// vetoed the dispatch). Pushing to the front restores the exact slot order
+    /// so the reserved-bg slot stays at the head; `release` would rotate the
+    /// ring and could hide the reserved slot from the next reserve check.
+    pub fn release_front(&mut self, slot_id: usize) {
+        if let Some(s) = self.slots.get_mut(slot_id) {
+            s.busy = false;
+            s.running_bg = false;
+        }
+        if !self.free_slots.contains(&slot_id) {
+            self.free_slots.push_front(slot_id);
+        }
+    }
+
     /// Slots that can still accept work (free + not yet assigned).
     #[allow(dead_code)] // used by tests and P3c metrics
     pub fn free_slot_count(&self) -> usize {
@@ -204,21 +218,42 @@ impl DispatchQueue {
 }
 
 /// RAII slot guard: any early return of a dispatched run task frees the slot
-/// while preserving affinity memory.
+/// while preserving affinity memory. It also owns the concurrency permit, so
+/// release ordering is enforced in one place: permit first, slot second,
+/// dispatch wakeup last (see `Drop`).
 pub struct SlotGuard {
     queue: Arc<parking_lot::Mutex<DispatchQueue>>,
     slot_id: usize,
+    permit: Option<OwnedSemaphorePermit>,
+    dispatch_notify: Arc<Notify>,
     released: bool,
 }
 
 impl SlotGuard {
-    /// Occupancy is assigned by the dispatcher; this guard only owns release.
-    pub fn new(queue: Arc<parking_lot::Mutex<DispatchQueue>>, slot_id: usize) -> Self {
+    /// Occupancy is assigned by the dispatcher; this guard owns both the slot
+    /// and its concurrency permit. Callers can release the permit early on an
+    /// abort path via `release_permit`, but must never drop it *after* the slot
+    /// is returned: a woken dispatcher would fail `try_acquire_owned` and
+    /// stall the queued run until the next 200 ms tick.
+    pub fn new(
+        queue: Arc<parking_lot::Mutex<DispatchQueue>>,
+        slot_id: usize,
+        permit: OwnedSemaphorePermit,
+        dispatch_notify: Arc<Notify>,
+    ) -> Self {
         Self {
             queue,
             slot_id,
+            permit: Some(permit),
+            dispatch_notify,
             released: false,
         }
+    }
+
+    /// Give up the concurrency permit before finalizing an aborted run, while
+    /// the slot stays busy until this guard drops (and wakes dispatch).
+    pub fn release_permit(&mut self) {
+        self.permit.take();
     }
 }
 
@@ -226,7 +261,12 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         if !self.released {
             self.released = true;
+            // 1. Permit first: a woken dispatcher must be able to acquire it.
+            self.permit.take();
+            // 2. Return the slot to the ring, keeping affinity memory.
             self.queue.lock().release(self.slot_id);
+            // 3. Wake dispatch now instead of waiting for the 200 ms tick.
+            self.dispatch_notify.notify_one();
         }
     }
 }
@@ -343,5 +383,88 @@ mod tests {
         let q3 = DispatchQueue::new(2, 0);
         assert!(!q3.slot_reserved_bg(0));
         assert!(!q3.slot_reserved_bg(1));
+    }
+
+    #[test]
+    fn release_front_keeps_reserved_slot_at_head() {
+        // A cap-vetoed pop must restore the ring order. `release` (push_back)
+        // would rotate slot 0 — the reserved-bg slot — to the tail.
+        let mut q = DispatchQueue::new(4, 1);
+        assert_eq!(q.pop_free_slot(), Some(0));
+        q.release_front(0);
+        for expected in 0..4 {
+            assert_eq!(q.pop_free_slot(), Some(expected));
+        }
+        assert_eq!(q.pop_free_slot(), None);
+    }
+
+    fn occupied_slot(
+        semaphore: &Arc<tokio::sync::Semaphore>,
+        queue: &Arc<parking_lot::Mutex<DispatchQueue>>,
+        run: &str,
+    ) -> (usize, OwnedSemaphorePermit) {
+        let permit = Arc::clone(semaphore)
+            .try_acquire_owned()
+            .expect("one permit available");
+        let entry = entry(run, "interactive", 0.0, None);
+        let slot = {
+            let mut q = queue.lock();
+            let s = q.pop_free_slot().expect("free slot");
+            q.assign(s, &entry);
+            s
+        };
+        (slot, permit)
+    }
+
+    #[tokio::test]
+    async fn slot_guard_drop_releases_permit_slot_and_wakes_dispatch() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let notify = Arc::new(Notify::new());
+        let queue = Arc::new(parking_lot::Mutex::new(DispatchQueue::new(1, 0)));
+        let (slot, permit) = occupied_slot(&semaphore, &queue, "r1");
+        assert_eq!(semaphore.available_permits(), 0);
+        assert_eq!(queue.lock().free_slot_count(), 0);
+
+        let guard = SlotGuard::new(Arc::clone(&queue), slot, permit, Arc::clone(&notify));
+        drop(guard);
+
+        assert_eq!(semaphore.available_permits(), 1, "permit must be released");
+        assert_eq!(queue.lock().free_slot_count(), 1, "slot must be returned");
+        tokio::time::timeout(std::time::Duration::from_millis(100), notify.notified())
+            .await
+            .expect("slot release must wake dispatch immediately");
+    }
+
+    #[tokio::test]
+    async fn slot_guard_releases_permit_before_returning_slot() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let notify = Arc::new(Notify::new());
+        let queue = Arc::new(parking_lot::Mutex::new(DispatchQueue::new(1, 0)));
+        let (slot, permit) = occupied_slot(&semaphore, &queue, "r2");
+        let guard = SlotGuard::new(Arc::clone(&queue), slot, permit, Arc::clone(&notify));
+
+        // Hold the queue lock so the guard's slot release blocks. The permit
+        // must already be free at this point: a woken dispatcher cannot be
+        // handed a free slot while no concurrency permit is available.
+        let q_lock = queue.lock();
+        let dropper = std::thread::spawn(move || drop(guard));
+        for _ in 0..100 {
+            if semaphore.available_permits() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            semaphore.available_permits(),
+            1,
+            "permit must drop before the guard locks DispatchQueue"
+        );
+        drop(q_lock);
+        dropper.join().expect("drop thread must not panic");
+        assert_eq!(
+            queue.lock().free_slot_count(),
+            1,
+            "slot released afterwards"
+        );
     }
 }

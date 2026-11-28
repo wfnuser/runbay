@@ -34,6 +34,5 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tempfile = "3.27"
-thiserror = "2.0"
 tokio = { version = "1", features = ["full"] }
 walkdir = "2.5"
