@@ -45,7 +45,9 @@ target/release/beta-bench \
 processes** with **one process serving N logical clients**. It does not use a
 RunBay native shared-tool proxy, an agent adapter, or OS sandboxing. The generated
 projects are small, read-only query fixtures with no default library, not a real
-monorepo or an agent-density experiment. Only 1/2-client smoke cases are supported.
+monorepo or an agent-density experiment. Default smoke runs 1 and 2 clients; any
+positive `--clients` list (e.g. `1 2 4 8`) is supported for scaling checks
+(`--version-study` still requires 2 clients).
 
 Requirements: Python 3.10+, Node, Linux procfs with readable `smaps_rollup`, and a
 locally installed TypeScript package (`lib/tsserver.js`; development target:
@@ -192,8 +194,10 @@ TMPDIR="$BENCH_TMPDIR" python3 -I -B beta-bench/tests/test_shared_tools_bench.py
 libraries, then rebuilds. It does not use a RunBay proxy or shared Cargo target
 and does not measure concurrent compilation or cross-checkout cache reuse.
 
-Requirements: Python 3.10+, Linux procfs, GNU `/usr/bin/time`, Rust 1.75.0, its
-local linker, and an already available [sccache v0.10.0](https://github.com/mozilla/sccache/releases/tag/v0.10.0).
+Requirements: Python 3.10+, Linux procfs, GNU `/usr/bin/time`, a local `rustc`
+(validated with 1.75.0 and 1.85.0; pass `--strict-versions` to enforce exact
+`sccache 0.10.0` + `rustc 1.75.0`), its local linker, and an already available
+[sccache v0.10.0](https://github.com/mozilla/sccache/releases/tag/v0.10.0).
 The benchmark installs nothing. Use absolute paths for `SCCACHE_BIN`, a **new**
 `RESULT_DIR` under a writable personal directory, and an existing, short personal
 `SOCKET_PARENT`; `BENCH_CPUS` is a permitted list of at most two logical CPU IDs.
@@ -265,3 +269,36 @@ illustrative; they are not production speedup or density estimates.
 ```bash
 TMPDIR="$BENCH_TMPDIR" python3 -I -B beta-bench/tests/test_build_cache_bench.py
 ```
+
+### Independent Linux reproduction & committed artifacts
+
+Sanitized raw JSON outputs from an independent Linux x86-64 reproduction (kernel 5.15,
+2 pinned CPUs via `taskset -c 0,1 nice -n 10`, Python 3.10.12, Node 22.14.0,
+TypeScript 5.9.3, `sccache 0.10.0`, `rustc 1.85.0`) are committed under
+`beta-bench/artifacts/shared_tools/`:
+
+- `tsserver_smoke.json` (runner SHA-256 `2b33536cf921dfc2...`, 12/12 passed):
+  2-client median service PSS **145.13 → 93.19 MiB (−35.8%)**, RSS **193.19 → 96.67 MiB**.
+- `tsserver_version_study.json` (9/9 passed):
+  G0 → G1 PSS **145.21 → 93.32 MiB**, B's first response **72.93 → 2.02 ms**;
+  G2 returned `V1` on the first query in 3/3 trials (median edit-to-V1 **3.81 ms**).
+- `tsserver_scaling_1_to_8.json` (24/24 passed; medians of 3 trials under 2 pinned CPUs):
+
+| Clients | Independent PSS (MiB) | Shared PSS (MiB) | PSS Saving | Independent RSS / Shared RSS (MiB) | Warm P95 Ind / Shared (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 93.20 | 93.01 | −0.2% (1.00×) | 96.6 / 96.5 | 1.87 / 1.25 |
+| 2 | 145.35 | 93.26 | −35.8% (1.56×) | 193.5 / 96.7 | 10.30 / 3.93 |
+| 4 | 249.60 | 93.56 | −62.5% (2.67×) | 386.9 / 96.9 | 20.01 / 4.49 |
+| 8 | 456.88 | 93.73 | −79.5% (4.87×) | 773.0 / 97.1 | 42.03 / 5.56 |
+
+- `sccache_serial_rustc185.json` (runner SHA-256 `952a62a29252331b...`, 9/9 trials & 39/39 checker runs passed on `rustc 1.85.0`):
+  G0 → G1 second-worker first build hit rate **0% → 100%**, median wall time
+  **257.27 → 78.48 ms (−69.5%)**, cache disk **16 → 8 KiB**; G2 edited build hit **50%**
+  (`102.12 ms`, unmodified library reused, edited library rebuilt and verified `17 43`).
+  All 24 Python regression tests (`15` tsserver including 2 real `tsserver` tests + `9` sccache) passed on the same host with zero residual processes.
+
+> Caveat: The 1–8 client scaling sweep runs the same small read-only fixture under 2 pinned
+> logical CPUs (where 8 independent Node processes contend for CPU, inflating independent P95).
+> On large compute-heavy workspaces with abundant cores, a single shared `tsserver` still
+> serializes CPU work; and cross-branch `sccache` sharing across separate RunBay CoW directories
+> requires path remapping (`SCCACHE_BASEDIR` / `--remap-path-prefix`), tracked separately.

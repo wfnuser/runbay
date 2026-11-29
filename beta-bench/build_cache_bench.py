@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local sccache v0.10.0 reuse benchmark; Linux, one compiler invocation at a time."""
+"""Local sccache reuse benchmark; Linux, one compiler invocation at a time."""
 import argparse
 import asyncio
 import importlib.util
@@ -141,6 +141,9 @@ async def communicate(args, env, cwd, timeout, server_groups=(), samples=None, s
             sampler.cancel()
             await asyncio.gather(sampler, return_exceptions=True)
         cleaned = await common.finish_cleanup(common.stop_group(proc))
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         if not cleaned['passed']:
             raise RuntimeError(f"command group did not exit: {cleaned}")
 
@@ -179,8 +182,11 @@ class Cache:
         out, _ = await communicate([str(self.args.sccache), '--show-stats', '--stats-format=json'],
                                     self.env, self.directory, self.args.timeout)
         report = json.loads(out)
-        if (report['version'], report['cache_location'], report['max_cache_size']) != (
-                '0.10.0', f'Local disk: "{self.cache}"', CACHE_LIMIT):
+        strict = getattr(self.args, 'strict_versions', False)
+        version = report.get('version')
+        if (not isinstance(version, str) or not version or (strict and version != '0.10.0') or
+                (report.get('cache_location'), report.get('max_cache_size')) != (
+                    f'Local disk: "{self.cache}"', CACHE_LIMIT)):
             raise RuntimeError('unexpected sccache backend, version or capacity')
         return report
 
@@ -194,7 +200,7 @@ class Cache:
         finally:
             result = await common.stop_group(self.process)
             if result['passed'] and self.socket.is_socket():
-                self.socket.unlink()
+                self.socket.unlink(missing_ok=True)
         result['passed'] &= self.process.returncode == 0
         return result
 
@@ -328,8 +334,10 @@ async def run(args):
         for tool, path, flag in [('sccache',args.sccache,'--version'),('rustc',args.rustc,'--version')]:
             out, _ = await communicate([str(path), flag], {'PATH':os.defpath,'HOME':str(root)}, root, args.timeout)
             meta[tool] = out.strip()
-        if meta['sccache'] != 'sccache 0.10.0' or not meta['rustc'].startswith('rustc 1.75.0 '):
-            raise RuntimeError('this benchmark was validated only with sccache 0.10.0 and Rust 1.75.0')
+        meta['strict_versions'] = bool(getattr(args, 'strict_versions', False))
+        if meta['strict_versions'] and (
+                meta['sccache'] != 'sccache 0.10.0' or not meta['rustc'].startswith('rustc 1.75.0 ')):
+            raise RuntimeError('strict version check failed: expected sccache 0.10.0 and Rust 1.75.0')
         arms = ['G0','G1','G2']
         for trial in range(1, args.repeats+1):
             for group in arms:
@@ -359,9 +367,13 @@ def main():
     parser.add_argument('--socket-parent', type=Path, required=True)
     parser.add_argument('--repeats', type=int, choices=(1,3), default=3)
     parser.add_argument('--timeout', type=float, default=8)
+    parser.add_argument('--strict-versions', action='store_true',
+                        help='require exact sccache 0.10.0 and rustc 1.75.0')
     args = parser.parse_args()
     for key in ('sccache','rustc','out_dir','socket_parent'):
         setattr(args, key, getattr(args,key).resolve())
+    if not Path('/usr/bin/time').is_file():
+        parser.error('GNU /usr/bin/time is required')
     if (sys.platform != 'linux' or len(os.sched_getaffinity(0)) > 2 or
             os.getpriority(os.PRIO_PROCESS, 0) < 10 or not 0 < args.timeout <= 15 or
             not args.socket_parent.is_dir() or not args.out_dir.parent.is_dir()):

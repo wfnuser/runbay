@@ -219,6 +219,18 @@ class BenchmarkTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('--version-study requires --clients 2', stderr.getvalue())
         self.assertFalse(output.exists())
 
+    def test_clients_rejects_non_positive_count(self):
+        output = self.root / 'must-not-create-zero'
+        argv = [str(SCRIPT), '--tsserver', str(SCRIPT), '--out-dir', str(output),
+                '--clients', '1', '0']
+        stderr = StringIO()
+        with patch.object(sys, 'argv', argv), redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as error:
+                bench.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn('client counts must be positive', stderr.getvalue())
+        self.assertFalse(output.exists())
+
     async def test_version_groups_match_v0_query_counts(self):
         workspace = bench.make_workspace(self.root / "A", "WORKSPACE_A")
         args = SimpleNamespace(timeout=5, sample_interval=0.05, rounds=2)

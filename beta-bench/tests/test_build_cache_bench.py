@@ -96,6 +96,49 @@ class BuildCacheTests(unittest.IsolatedAsyncioTestCase):
             pid = int((root/'pid').read_text())
             self.assertFalse(bc.common.group_members({pid}))
 
+    async def test_stats_allows_other_sccache_versions_unless_strict(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+            root = Path(tmp)
+            sock = root / 's.sock'
+            cache = bc.Cache(root / 'c', sock, SimpleNamespace(sccache='/unused', timeout=1, strict_versions=False))
+            cache.process = SimpleNamespace(returncode=None)
+            payload = bc.json.dumps({
+                'version': '0.11.0',
+                'cache_location': f'Local disk: "{cache.cache}"',
+                'max_cache_size': bc.CACHE_LIMIT,
+            })
+            with (patch.object(Path, 'is_socket', return_value=True),
+                  patch.object(bc, 'communicate', new_callable=AsyncMock, return_value=(payload, 1.0))):
+                report = await cache.stats()
+                self.assertEqual(report['version'], '0.11.0')
+                cache.args.strict_versions = True
+                with self.assertRaisesRegex(RuntimeError, 'unexpected sccache backend'):
+                    await cache.stats()
+
+    async def test_sampler_error_cancels_and_reaps_command_group(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+            root = Path(tmp)
+            code = 'import os, pathlib, time; pathlib.Path("pid").write_text(str(os.getpid())); time.sleep(30)'
+            oversized = {'processes': [], 'exited_during_sample': 0,
+                         'pss_kib': 1, 'rss_kib': (bc.MEMORY_LIMIT // 1024) + 1}
+            with patch.object(bc, 'memory', return_value=oversized):
+                with self.assertRaisesRegex(RuntimeError, 'sampled RSS threshold exceeded'):
+                    await bc.communicate([sys.executable, '-I', '-c', code], {'PATH': os.defpath},
+                                         root, 5, server_groups=(), samples=[], stage='s', compiler=Path('/unused'))
+            if (root / 'pid').exists():
+                self.assertFalse(bc.common.group_members({int((root / 'pid').read_text())}))
+
+    async def test_close_tolerates_socket_removed_before_unlink(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+            root = Path(tmp)
+            sock = root / 'already-gone.sock'
+            cache = bc.Cache(root / 'c', sock, SimpleNamespace(sccache='/unused', timeout=1))
+            cache.process = SimpleNamespace(pid=1, returncode=0)
+            with (patch.object(Path, 'is_socket', return_value=True),
+                  patch.object(bc.common, 'stop_group', new_callable=AsyncMock, return_value={'passed': True})):
+                res = await cache.close()
+            self.assertTrue(res['passed'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -573,8 +573,8 @@ def main():
     parser.add_argument("--tsserver", type=Path, required=True, help="absolute path to TypeScript lib/tsserver.js")
     parser.add_argument("--node", type=Path, default=Path(shutil.which("node") or "/usr/bin/node"))
     parser.add_argument("--out-dir", type=Path, required=True, help="new directory, must not exist")
-    parser.add_argument("--clients", nargs="+", type=int, choices=(1, 2),
-                        help="client counts (default: 1 2; version study requires 2)")
+    parser.add_argument("--clients", nargs="+", type=int,
+                        help="positive client counts (default: 1 2; version study requires 2)")
     parser.add_argument("--version-study", action="store_true",
                         help="run G0/G1/G2 with two clients instead of the default smoke matrix")
     parser.add_argument("--repeats", type=int, default=3)
@@ -591,6 +591,8 @@ def main():
         parser.error("--version-study requires --clients 2 (or omit --clients)")
     if args.clients is None:
         args.clients = [2] if args.version_study else [1, 2]
+    if any(c <= 0 for c in args.clients):
+        parser.error("client counts must be positive")
     if len(set(args.clients)) != len(args.clients):
         parser.error("duplicate client counts")
     args.node, args.tsserver = args.node.resolve(), args.tsserver.resolve()
