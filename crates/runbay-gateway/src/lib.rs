@@ -400,7 +400,26 @@ async fn handle_request(
         );
     }
 
-    // 3. Collect request body while listening for mid-body revocation
+    // 3. Reject declared oversized Content-Length early, then collect body under hard cap
+    //    while listening for mid-body revocation.
+    if let Some(cl) = req
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if cl > MAX_REQUEST_BODY_BYTES as u64 {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Bytes::from(
+                    serde_json::json!({
+                        "error": format!("request_body_exceeds_{MAX_REQUEST_BODY_BYTES}_bytes")
+                    })
+                    .to_string(),
+                ),
+            );
+        }
+    }
     let raw_bytes = tokio::select! {
         biased;
         _ = meta.cancel_notify.notified(), if !meta.is_revoked() => {
@@ -666,37 +685,17 @@ async fn handle_request(
             while let Some(nl_pos) = line_buf.find('\n') {
                 let line = line_buf[..nl_pos].trim().to_string();
                 line_buf.drain(..=nl_pos);
-                if let Some(dstr) = line.strip_prefix("data:").map(str::trim) {
-                    if !dstr.is_empty() && dstr != "[DONE]" {
-                        if let Ok(ch) = serde_json::from_str::<serde_json::Value>(dstr) {
-                            let obs = usage_from_payload(&ch);
-                            if let Some(v) = obs.prompt {
-                                prompt_tokens = v;
-                            }
-                            if let Some(v) = obs.completion {
-                                completion_tokens = v;
-                            }
-                            if let Some(v) = obs.cached.filter(|&v| v > 0) {
-                                cached_tokens = v;
-                            }
-                            if spec_tool.is_none() {
-                                if let Some(fn_name) = extract_first_tool_name(&ch) {
-                                    spec_tool = Some(fn_name.clone());
-                                    spec_detect_ms =
-                                        Some(round2(t0.elapsed().as_secs_f64() * 1000.0));
-                                    if let Some(cb) = stream_state.on_specbox_tool.as_ref() {
-                                        let cb_clone = Arc::clone(cb);
-                                        let name_owned = fn_name.clone();
-                                        prewarm_task =
-                                            Some(tokio::task::spawn_blocking(move || {
-                                                cb_clone(&name_owned)
-                                            }));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                observe_sse_line(
+                    &line,
+                    &mut prompt_tokens,
+                    &mut cached_tokens,
+                    &mut completion_tokens,
+                    &mut spec_tool,
+                    &mut spec_detect_ms,
+                    &mut prewarm_task,
+                    &stream_state,
+                    t0,
+                );
             }
 
             let sent = tokio::select! {
@@ -710,6 +709,23 @@ async fn handle_request(
             if sent.is_err() {
                 aborted = true;
                 break;
+            }
+        }
+
+        if !aborted {
+            let tail = line_buf.trim();
+            if !tail.is_empty() {
+                observe_sse_line(
+                    tail,
+                    &mut prompt_tokens,
+                    &mut cached_tokens,
+                    &mut completion_tokens,
+                    &mut spec_tool,
+                    &mut spec_detect_ms,
+                    &mut prewarm_task,
+                    &stream_state,
+                    t0,
+                );
             }
         }
 
@@ -792,6 +808,53 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn observe_sse_line(
+    line: &str,
+    prompt_tokens: &mut u64,
+    cached_tokens: &mut u64,
+    completion_tokens: &mut u64,
+    spec_tool: &mut Option<String>,
+    spec_detect_ms: &mut Option<f64>,
+    prewarm_task: &mut Option<tokio::task::JoinHandle<Result<f64, String>>>,
+    stream_state: &GatewayInner,
+    t0: Instant,
+) {
+    let Some(dstr) = line.strip_prefix("data:").map(str::trim) else {
+        return;
+    };
+    if dstr.is_empty() || dstr == "[DONE]" {
+        return;
+    }
+    let Ok(ch) = serde_json::from_str::<serde_json::Value>(dstr) else {
+        return;
+    };
+    let obs = usage_from_payload(&ch);
+    // Cumulative usage counters are monotonically non-decreasing within one
+    // API call; taking max prevents a trailing `message_delta` that carries
+    // `input_tokens: 0` or omits cache segments from clobbering `message_start`.
+    if let Some(v) = obs.prompt {
+        *prompt_tokens = (*prompt_tokens).max(v);
+    }
+    if let Some(v) = obs.completion {
+        *completion_tokens = (*completion_tokens).max(v);
+    }
+    if let Some(v) = obs.cached {
+        *cached_tokens = (*cached_tokens).max(v);
+    }
+    if spec_tool.is_none() {
+        if let Some(fn_name) = extract_first_tool_name(&ch) {
+            *spec_tool = Some(fn_name.clone());
+            *spec_detect_ms = Some(round2(t0.elapsed().as_secs_f64() * 1000.0));
+            if let Some(cb) = stream_state.on_specbox_tool.as_ref() {
+                let cb_clone = Arc::clone(cb);
+                let name_owned = fn_name.clone();
+                *prewarm_task = Some(tokio::task::spawn_blocking(move || cb_clone(&name_owned)));
+            }
+        }
+    }
+}
+
 /// Token usage carried by one response body or one SSE `data:` payload.
 /// `prompt` is the whole prompt size and `cached` the part served from the
 /// provider's prompt cache, whatever the wire dialect calls them.
@@ -831,8 +894,10 @@ fn usage_from_payload(j: &serde_json::Value) -> UsageObs {
     if cache_read.is_some() || cache_write.is_some() {
         // Anthropic Messages: `input_tokens` excludes both cache segments.
         let read = cache_read.unwrap_or(0);
+        let write = cache_write.unwrap_or(0);
+        let input = n("input_tokens").unwrap_or(0);
         return UsageObs {
-            prompt: n("input_tokens").map(|i| i + read + cache_write.unwrap_or(0)),
+            prompt: Some(input.saturating_add(read).saturating_add(write)),
             cached: Some(read),
             completion: n("output_tokens"),
         };
@@ -1258,6 +1323,157 @@ mod tests {
                 completion: Some(21),
                 ..Default::default()
             }
+        );
+        // Anthropic cache segments still report total prompt even when input_tokens is omitted.
+        assert_eq!(
+            obs(
+                serde_json::json!({"usage": {"cache_read_input_tokens": 3800, "cache_creation_input_tokens": 200, "output_tokens": 5}})
+            ),
+            full(4000, 3800, 5)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_sse_message_delta_does_not_clobber_prompt_tokens() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}/anthropic/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let delta_input = body["delta_input"].as_u64().unwrap_or(0);
+                    let sse = format!(
+                        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",\"usage\":{{\"input_tokens\":12,\"cache_creation_input_tokens\":188,\"cache_read_input_tokens\":3800,\"output_tokens\":1}}}}}}\n\n\
+                         event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"input_tokens\":{delta_input},\"output_tokens\":9}}}}\n\n\
+                         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                    );
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(Full::new(Bytes::from(sse)))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            }
+        });
+
+        let gateway = SecretlessLoopbackGateway::start(upstream, "host-only-key", None)
+            .await
+            .unwrap();
+        let observed = Arc::new(Mutex::new(Vec::<(u64, u64, u64)>::new()));
+        let observed_cb = Arc::clone(&observed);
+        gateway.set_record_listener(move |rec| {
+            observed_cb
+                .lock()
+                .push((rec.prompt_tokens, rec.cached_tokens, rec.completion_tokens));
+        });
+        let token = gateway.mint_run_token("anthropic-clobber", None);
+        let client = reqwest::Client::new();
+
+        for delta_input in [0u64, 12u64] {
+            let resp = client
+                .post(format!("{}/messages", gateway.base_url()))
+                .header("x-api-key", &token)
+                .json(&serde_json::json!({
+                    "model": "test-model",
+                    "stream": true,
+                    "delta_input": delta_input,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let _ = resp.text().await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(*observed.lock(), vec![(4000, 3800, 9), (4000, 3800, 9)]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_responses_api_sse_usage_and_eof_flush_reach_record_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = service_fn(|_: Request<Incoming>| async {
+                // Intentionally omit trailing newline on final data line to test EOF flush.
+                let sse = concat!(
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"usage\":null}}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"usage\":{\"input_tokens\":4000,\"output_tokens\":8,\"input_tokens_details\":{\"cached_tokens\":3800}}}}"
+                );
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Full::new(Bytes::from_static(sse.as_bytes())))
+                        .unwrap(),
+                )
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+
+        let gateway = SecretlessLoopbackGateway::start(upstream, "host-only-key", None)
+            .await
+            .unwrap();
+        let observed = Arc::new(Mutex::new(Vec::<(u64, u64, u64)>::new()));
+        let observed_cb = Arc::clone(&observed);
+        gateway.set_record_listener(move |rec| {
+            observed_cb
+                .lock()
+                .push((rec.prompt_tokens, rec.cached_tokens, rec.completion_tokens));
+        });
+        let token = gateway.mint_run_token("responses-sse", None);
+        let resp = reqwest::Client::new()
+            .post(format!("{}/responses", gateway.base_url()))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({"model": "gpt-5.4-mini", "stream": true, "input": "hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = resp.text().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(*observed.lock(), vec![(4000, 3800, 8)]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_gateway_rejects_oversized_content_length_with_413() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mock = MockUpstreamServer::start().await.unwrap();
+        let gateway = SecretlessLoopbackGateway::start(mock.base_url(), "host-only-key", None)
+            .await
+            .unwrap();
+        let token = gateway.mint_run_token("oversized", None);
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", gateway.port()))
+            .await
+            .unwrap();
+        let req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_REQUEST_BODY_BYTES + 1
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 413 "),
+            "expected HTTP 413 response, got: {text}"
+        );
+        assert!(
+            text.contains(&MAX_REQUEST_BODY_BYTES.to_string()),
+            "expected limit in body: {text}"
+        );
+        assert!(
+            mock.seen_auth_headers().is_empty(),
+            "oversized request must never reach upstream"
         );
     }
 
