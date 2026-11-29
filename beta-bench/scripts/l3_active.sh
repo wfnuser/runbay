@@ -12,10 +12,13 @@
 #
 # The rescue-candidate generator is a per-cluster pipeline: warm a 44KB
 # prefix (crosses the 10k-token rescue floor; prompt_tokens_est = bytes/4 and
-# MAX_PROMPT_BYTES = 64KB caps it at 16k), wait for its 300s TTL to slide into
-# the 35s window, then re-submit — each re-submit is one genuine rescue
-# candidate. Pipelines run concurrently so 30 candidates complete in ~1 TTL
-# period instead of 30.
+# MAX_PROMPT_BYTES = 64KB caps it at 16k), poll the daemon's cache journal
+# until that cluster's rem_ttl drops to the target (default 30s, inside the
+# 35s rescue window), then re-submit — each re-submit is one genuine rescue
+# candidate. Polling the request_start-anchored journal instead of sleeping a
+# fixed 285s keeps the candidate in-window even when Active-mode defer delays
+# the warm run. Pipelines run concurrently so 30 candidates complete in ~1
+# TTL period instead of 30.
 #
 # Usage (WSL2):
 #   export RUNBAY_LLM_API_KEY=sk-...          # DeepSeek key
@@ -28,7 +31,8 @@
 #                 RUNBAY_L3_WS        (default ~/runbay-l3-ws, outside state dir)
 #                 RUNBAY_L3_PORT      (default 7318)
 #                 RUNBAY_L3_MODE      (default active; shadow = FIFO control arm)
-#                 N_CLUSTERS N_BG N_FG_FILL L3_RESCUE_SLEEP_S
+#                 N_CLUSTERS N_BG N_FG_FILL L3_RESCUE_TARGET_REM_S
+#                 L3_RESCUE_POLL_S L3_RESCUE_WAIT_TIMEOUT_S
 #
 # A/B control: set RUNBAY_L3_MODE=shadow to run the identical workload with
 # FIFO dispatch (no guardrails, no AIMD) against a separate state dir. Compare
@@ -61,13 +65,25 @@ esac
 # candidates and reports a bogus hit rate.
 RUN_START_TS="$(date +%s)"
 
-# Slide rem_ttl from 300s (TTL) down into the 35s rescue window. rem_ttl is
-# measured from the warm job's gateway-call start (request_start), so
-# rem_ttl = 300 - (service_time + sleep). sleep must land rem_ttl in (0, 35]:
-# 285 leaves ~12s with ~0.6s service. Uses a FRESH var name (L3_RESCUE_SLEEP_S)
-# so a stale RESCUE_SLEEP_S left over from an earlier script version can't
-# silently shorten the wait (the first SMOKE got rem_ttl≈40s > 35 this way).
-L3_RESCUE_SLEEP_S="${L3_RESCUE_SLEEP_S:-285}"
+# Submit the rescue when the scheduler's own cache view says rem_ttl is inside
+# the rescue window. TTL is anchored at the warm call's request_start, which
+# Active-mode defer can move far later than submit time; a fixed sleep after
+# run completion therefore drifts and produced zero candidates in c09be7e.
+# Poll the durable cache journal/snapshot instead and fire at <= target (the
+# default 30s leaves headroom below the 35s candidate ceiling).
+L3_RESCUE_TARGET_REM_S="${L3_RESCUE_TARGET_REM_S:-30}"
+L3_RESCUE_POLL_S="${L3_RESCUE_POLL_S:-2}"
+L3_RESCUE_WAIT_TIMEOUT_S="${L3_RESCUE_WAIT_TIMEOUT_S:-360}"
+python3 - "$L3_RESCUE_TARGET_REM_S" "$L3_RESCUE_POLL_S" "$L3_RESCUE_WAIT_TIMEOUT_S" <<'PY'
+import sys
+target, poll, timeout = sys.argv[1:4]
+if not (0 < float(target) <= 35):
+    sys.exit("L3_RESCUE_TARGET_REM_S must be in (0, 35]")
+if float(poll) <= 0:
+    sys.exit("L3_RESCUE_POLL_S must be > 0")
+if not timeout.isdigit() or int(timeout) <= 0:
+    sys.exit("L3_RESCUE_WAIT_TIMEOUT_S must be a positive integer")
+PY
 # fg fillers must outlive the 40s starvation ceiling so a queued bg job can
 # actually be forced out by `ceiling`/`bg_reserved`. At 35s (the old value)
 # the fillers exited before the ceiling, so starvation=0 was a trivial pass.
@@ -271,6 +287,79 @@ print(sum(1 for r in runs if r.get("state") not in ("succeeded", "failed", "canc
   echo "      warn: some runs not terminal in 600s"
 }
 
+# Poll the cache table's durable state for this cluster's renewal anchor.
+# `cache_table.journal.jsonl` records `renew.at = request_start`; the snapshot
+# carries the compacted `last_touch`. Both are absolute unix seconds, so both
+# Shadow and Active arms use the same physical trigger regardless of defer.
+# stdout: remaining TTL in seconds when known; exit 0 = target reached,
+# 2 = already cold, 3 = anchor not visible yet / rem still above target.
+rescue_rem_ttl() { # $1 cluster -> prints remaining seconds
+  python3 - "$STATE_DIR" "$1" "$RUN_START_TS" "$L3_RESCUE_TARGET_REM_S" <<'PY'
+import json, sys, time
+from pathlib import Path
+
+state, cluster = Path(sys.argv[1]), sys.argv[2]
+started, target = float(sys.argv[3]), float(sys.argv[4])
+sched = state / "scheduler"
+anchor = None
+
+snap = sched / "cache_table.snapshot.json"
+if snap.exists():
+    try:
+        ent = json.loads(snap.read_text(errors="replace")).get("entries", {}).get(cluster)
+        if ent and float(ent.get("last_touch", 0)) >= started - 1:
+            anchor = float(ent["last_touch"])
+    except Exception:
+        pass
+
+journal = sched / "cache_table.journal.jsonl"
+if journal.exists():
+    for line in journal.read_text(errors="replace").splitlines():
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("op") != "renew" or ev.get("cluster") != cluster:
+            continue
+        at = float(ev.get("at", 0))
+        if at >= started - 1:
+            anchor = at if anchor is None else max(anchor, at)
+
+if anchor is None:
+    sys.exit(3)
+rem = anchor + 300.0 - time.time()
+print(f"{rem:.1f}")
+sys.exit(0 if 0 < rem <= target else (2 if rem <= 0 else 3))
+PY
+}
+
+wait_rescue_window() { # $1 cluster
+  local cluster="$1" rem="" rc deadline=$((SECONDS + L3_RESCUE_WAIT_TIMEOUT_S)) logged=0
+  while (( SECONDS < deadline )); do
+    if rem="$(rescue_rem_ttl "$cluster")"; then
+      echo "      note: cluster $cluster rem_ttl=${rem}s (<= ${L3_RESCUE_TARGET_REM_S}s); submitting rescue"
+      return 0
+    else
+      rc=$?
+    fi
+    if (( rc == 2 )); then
+      echo "FATAL: cluster $cluster went cold (rem_ttl=${rem}s) before the rescue window" >&2
+      return 1
+    fi
+    if (( rc != 3 )); then
+      echo "FATAL: rescue_rem_ttl failed for cluster $cluster (rc=$rc)" >&2
+      return 1
+    fi
+    if (( logged == 0 )) && [[ -n "$rem" ]]; then
+      echo "      note: cluster $cluster warm anchor visible, rem_ttl=${rem}s"
+      logged=1
+    fi
+    sleep "$L3_RESCUE_POLL_S"
+  done
+  echo "FATAL: timed out after ${L3_RESCUE_WAIT_TIMEOUT_S}s waiting for cluster $cluster to enter the rescue window" >&2
+  return 1
+}
+
 # Prime the agent's MVCC store before phase A. A 30-way first-submit burst used
 # to race inside `MVCCWorkspaceStore::new` (destructive reset of the base dir),
 # producing `Directory not empty` / `File exists` on POST /run. The daemon fix
@@ -292,14 +381,15 @@ wait_run "$warmup_rid"
 echo "      warm-up run complete: $warmup_rid"
 
 echo "[3/4] driving traffic..."
-echo "      phase A: rescue pipeline ($N_CLUSTERS clusters: warm -> ${L3_RESCUE_SLEEP_S}s -> rescue)..."
+echo "      phase A: rescue pipeline ($N_CLUSTERS clusters: warm -> poll rem_ttl <= ${L3_RESCUE_TARGET_REM_S}s -> rescue)..."
 RESCUE_PIDS=""
 for k in $(seq 1 "$N_CLUSTERS"); do
   (
-    rid="$(submit_one "rescue$k" "$PREFIX_FILE" "warm-rescue$k" "interactive")"
+    cluster="rescue$k"
+    rid="$(submit_one "$cluster" "$PREFIX_FILE" "warm-$cluster" "interactive")"
     wait_run "$rid"
-    sleep "$L3_RESCUE_SLEEP_S"           # slide rem_ttl into the 35s rescue window
-    submit_one "rescue$k" "$PREFIX_FILE" "rescue-rescue$k" "interactive" >/dev/null
+    wait_rescue_window "$cluster"       # anchored on the daemon's cache journal
+    submit_one "$cluster" "$PREFIX_FILE" "rescue-$cluster" "interactive" >/dev/null
   ) &
   RESCUE_PIDS="$RESCUE_PIDS $!"
 done

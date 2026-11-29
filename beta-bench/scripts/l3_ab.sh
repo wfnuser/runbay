@@ -14,7 +14,8 @@
 #   SMOKE=1 ./beta-bench/scripts/l3_ab.sh   # 3 candidates/arm, pipeline check
 #   ./beta-bench/scripts/l3_ab.sh           # 30 candidates/arm, ~16 min total
 #
-# Tunables: N_CLUSTERS N_BG N_FG_FILL L3_RESCUE_SLEEP_S
+# Tunables: N_CLUSTERS N_BG N_FG_FILL L3_RESCUE_TARGET_REM_S
+#           L3_RESCUE_POLL_S L3_RESCUE_WAIT_TIMEOUT_S
 #           RUNBAY_AB_ROOT (default ~/.runbay-l3-ab holds both arms)
 set -euo pipefail
 
