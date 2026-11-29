@@ -1382,14 +1382,23 @@ impl DaemonSupervisor {
         // Fill free slots while permits are available AND the AIMD logical
         // cap still admits work. The physical semaphore alone is not enough:
         // a lowered cap must throttle real concurrency in Active mode.
-        // Reserved-bg slots keep their priority inside `pick_best`, but share
-        // the same cap — a fairness reservation is not a cap bypass.
+        //
+        // Reserved-bg slots keep their priority inside `pick_best`. When the
+        // soft cap is closed an ordinary pick is vetoed, but a hard guardrail
+        // reason (`ceiling`/`bg_reserved`/`expiry_escalation`) still bypasses
+        // it. So a veto must NOT stop the drain: a free reserved slot sitting
+        // behind a vetoed normal slot would otherwise be starved even with BG
+        // jobs waiting. Rotate the vetoed slot to the back and keep trying.
         let effective_cap = if active_mode {
             self.runtime_pool.aimd_cap()
         } else {
             self.config.max_concurrent_runs as f64
         };
         let min_cap = self.runtime_pool.config().aimd_min_cap();
+        // Consecutive soft-cap vetoes in this drain; reset on every successful
+        // dispatch. Bounds the retry loop to one full free-ring pass so a
+        // permanently closed cap cannot spin forever.
+        let mut veto_streak = 0usize;
         loop {
             let in_flight = self
                 .config
@@ -1450,13 +1459,21 @@ impl DaemonSupervisor {
                     reason,
                 ) {
                     drop(permit);
-                    // Restore the slot to the head of the free ring: a vetoed
-                    // pop must not rotate the reserved-bg slot out of position.
-                    q.release_front(slot_id);
-                    return;
+                    // Do not return here. Put the vetoed slot at the BACK of
+                    // the ring and try the next free slot: a reserved-bg slot
+                    // behind it can pick a BG job with `bg_reserved`, a hard
+                    // guardrail that bypasses the soft cap. Stop only after a
+                    // full pass of vetoes (no slot can be admitted).
+                    q.release(slot_id);
+                    veto_streak += 1;
+                    if veto_streak >= q.free_slot_count() {
+                        return;
+                    }
+                    continue;
                 }
                 let entry = q.take(idx);
                 q.assign(slot_id, &entry);
+                veto_streak = 0;
                 (entry, reason, score)
             };
 

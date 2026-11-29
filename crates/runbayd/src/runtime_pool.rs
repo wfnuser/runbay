@@ -1605,6 +1605,54 @@ mod tests {
     }
 
     #[test]
+    fn cap_veto_rotates_to_reserved_bg_slot_instead_of_aborting() {
+        use crate::dispatcher::DispatchQueue;
+        // Review finding #2 (2026-11-29): with `free_slots = [normal, reserved]`
+        // under `in_flight >= cap` and BG + FG waiting, the leading normal slot
+        // picks an ordinary FG job that the soft cap vetoes. The veto must NOT
+        // abort the drain: rotating to the reserved slot lets `bg_reserved`
+        // (a hard guardrail) bypass the cap and dispatch the BG job.
+        let mut q = DispatchQueue::new(2, 1); // slot 0 reserved, slot 1 normal
+        assert!(q.slot_reserved_bg(0));
+        assert!(!q.slot_reserved_bg(1));
+        // Force ring order [1(normal), 0(reserved)]: pop the reserved slot 0
+        // and release it to the back, leaving it behind the normal slot 1.
+        assert_eq!(q.pop_free_slot(), Some(0)); // ring = [1]
+        q.release(0); // ring = [1, 0]
+
+        let p = pool();
+        let now = 5000.0;
+        let cands = vec![
+            cand("fg", "interactive", now - 5.0, false, None),
+            cand("bg", "background", now - 5.0, false, None),
+        ];
+        let (in_flight, cap, min_cap, max) = (4usize, 2.0f64, 2.0f64, 4usize);
+
+        // Mirror drain_dispatch's bounded slot scan: veto → release to back →
+        // next slot. At most `passes` iterations, so a closed cap cannot spin.
+        let passes = q.free_slot_count();
+        let mut dispatched: Option<(&'static str, String)> = None;
+        for _ in 0..passes {
+            let slot = match q.pop_free_slot() {
+                Some(s) => s,
+                None => break,
+            };
+            let reserved = q.slot_reserved_bg(slot);
+            let (idx, reason, _) = p.pick_best(&cands, now, None, reserved).unwrap();
+            if dispatch_allowed(true, in_flight, cap, min_cap, max, reason) {
+                dispatched = Some((reason, cands[idx].meta.run_id.clone()));
+                break;
+            }
+            q.release(slot); // veto → rotate to back, keep draining
+        }
+
+        let (reason, run_id) =
+            dispatched.expect("reserved BG must dispatch past a vetoed normal slot");
+        assert_eq!(reason, "bg_reserved");
+        assert_eq!(run_id, "bg");
+    }
+
+    #[test]
     fn aimd_cap_defers_at_admission_and_wait_counts_deferred() {
         let p = pool();
         let m = meta("run_aimd_cap_gate", "c_cap", "interactive", 100);

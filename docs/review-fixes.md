@@ -170,7 +170,8 @@ generate_rate_limited_workload(seed, n_jobs, overload, ttft, decode)
 | `crates/runbay-scheduler/src/lib.rs` | #2 |
 | `beta-bench/artifacts/sched_eval.{json,md}` | #2 |
 | `beta-bench/artifacts/stress_bench.{json,md}` | #2 |
-| `beta-bench/artifacts/beta_bench_results.json` | #2 复现 |
+| `beta-bench/artifacts/beta_bench_results.json` | 保留 main 的 macOS 规范版本（WSL 覆盖已回退） |
+| `beta-bench/artifacts/l3_ab_deepseek.json`（新增） | 脱敏线上 A/B 汇总，审计用 |
 | `beta-bench/scripts/l3_active.sh` | 容量排队 + MVCC 竞争 + 429/p95 报表 |
 | `beta-bench/scripts/l3_ab.sh`（新增） | Shadow-vs-Active 对照组与验收判据 |
 | `.gitattributes`（新增） | `*.sh text eol=lf`，修 WSL 下 CRLF 语法错误 |
@@ -180,7 +181,7 @@ generate_rate_limited_workload(seed, n_jobs, overload, ttft, decode)
 ## 5. 验证命令
 
 ```bash
-cd /mnt/d/hkust-gz/6000T/cowiki/runbay
+cd <runbay 仓库根目录>   # WSL 下例如 /mnt/d/<...>/runbay
 
 # 逐 crate
 cargo fmt --all -- --check
@@ -242,6 +243,15 @@ Admission reasons：shadow `normal 26 / capacity_wait 31 / aimd_floor 1 / rescue
 - 报告未直接观测 `/metrics` 的 `aimd.mode` / `cap` 曲线；`capacity_wait 34` 只能证明闸门在关，cap 是否从地板爬回仍缺直接证据。
 
 复现命令见第 5 节；`L3_DEADLINE_BUDGET_S=8` 可专门验证紧预算下 `budget_reject` 硬闸与 AIMD 的联动。
+
+### 第二轮 review（2026-11-29，见本分支最新提交）
+
+maintainer 在 `d87a890` 后确认 5 个 blocker 全部干净修复（macOS arm64 上 76/76 PASS），并提出 2 个新 blocking：
+
+1. **`beta_bench_results.json` 被 WSL 结果覆盖**：该 artifact 在 `main` 上是 macOS Apple Silicon 的 `apfs_clonefile_syscall` 19×–21× CoW 规范数据，被本分支的 `linux (x86_64) full_copy_fallback` 替换。已 `git checkout main --` 回退，PR 自己的结果仍在 `sched_eval` / `stress_bench`。
+2. **`drain_dispatch` 软 cap 否决跳过 reserved slot**：`free_slots = [normal, reserved]` 且 `in_flight >= cap` 时，先弹出的 normal slot 选中普通 FG 被否决，旧代码 `release_front` + `return`，排在后面的 reserved-bg slot 永远没机会触发 `bg_reserved`（硬 guardrail，可绕过软 cap），BG 被饿死。修法：否决时改用 `release` 把 slot 轮转到队尾并 `continue` 尝试下一个 free slot，用 `veto_streak >= free_slot_count()` 限制为一轮完整扫描防止死循环；成功派发时重置计数。同步删掉与 L2 行为矛盾的旧注释（"a fairness reservation is not a cap bypass"），并补充单测 `cap_veto_rotates_to_reserved_bg_slot_instead_of_aborting`（真实 `DispatchQueue` ring `[1,0]` + `pick_best` + `dispatch_allowed`，断言最终在 reserved slot 派发 `bg_reserved`）。
+
+非阻塞项：已把 §5 的本地路径改为仓库相对写法；已新增脱敏 `beta-bench/artifacts/l3_ab_deepseek.json` 供审计。未 rebase 到 `main@95daa02`（reviewer 列为 non-blocking，rebase 会重写 7 个已验证提交并可能与 PR #12 冲突），留待 maintainer 决定。
 
 ## 6. 非阻塞建议（review 附带，未处理）
 

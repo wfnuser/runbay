@@ -1,0 +1,77 @@
+{
+  "schema": "runbay-l3-ab-v1",
+  "description": "Sanitized live Shadow-vs-Active acceptance summary (§7 of docs/review-fixes.md). No prompts, API keys or raw ledger rows are included.",
+  "environment": {
+    "upstream": "https://api.deepseek.com",
+    "model": "deepseek-chat",
+    "mode": "wsl2-x86_64",
+    "scheduler_modes": ["shadow", "active"],
+    "deadline_budget_s": {"fg": 120, "bg": 600},
+    "commit": "d87a890"
+  },
+  "workload": {
+    "rescue_candidates_per_arm": 30,
+    "background_jobs_per_arm": 4,
+    "fg_fillers_per_arm": 4,
+    "fg_filler_duration_s": 50,
+    "rescue_window_rem_ttl_s": {"min": 0.0, "max": 35.0}
+  },
+  "metrics": {
+    "shadow": {
+      "rescue_candidates": 30,
+      "rescue_hits": 30,
+      "rescue_hit_rate": 1.0,
+      "rescue_wilson95_lower": 0.886,
+      "background_jobs": 4,
+      "starved_over_40s": 4,
+      "reject_decisions_log": 0,
+      "enforced_429": 0,
+      "enforced_429_rate": 0.0,
+      "wait_p95_s": 101.8,
+      "orphan_admit_defer": 0,
+      "guardrail_dispatch": 0,
+      "admission_reasons": {"normal": 26, "capacity_wait": 31, "aimd_floor": 1, "rescue_window": 11},
+      "dispatch_reasons": {"normal": 69}
+    },
+    "active": {
+      "rescue_candidates": 30,
+      "rescue_hits": 30,
+      "rescue_hit_rate": 1.0,
+      "rescue_wilson95_lower": 0.886,
+      "background_jobs": 4,
+      "starved_over_40s": 0,
+      "reject_decisions_log": 0,
+      "enforced_429": 0,
+      "enforced_429_rate": 0.0,
+      "wait_p95_s": 22.1,
+      "orphan_admit_defer": 0,
+      "guardrail_dispatch": 4,
+      "admission_reasons": {"normal": 18, "capacity_wait": 34, "rescue_window": 17},
+      "dispatch_reasons": {"normal": 35, "rescue_window": 30, "bg_reserved": 4}
+    },
+    "delta_active_minus_shadow": {
+      "starved_over_40s": -4,
+      "wait_p95_s": -79.7,
+      "guardrail_dispatch": 4,
+      "enforced_429": 0
+    }
+  },
+  "verdict": {
+    "ab_verdict": "PASS",
+    "checks": [
+      "two arms have candidates",
+      "both arms >= expected n",
+      "active rescue >= 95%",
+      "active beats shadow (>=)",
+      "active starvation == 0",
+      "no orphan admit/defer"
+    ],
+    "caveats": [
+      "single run: association, not a statistically powered causal effect",
+      "Wilson95 lower bound 88.6% at n=30 (n>=73 needed to claim >=95%)",
+      "429 rate and wait p95 are reported, not judged (no SLO configured)",
+      "aimd.mode / cap curve not directly observed in this run"
+    ]
+  },
+  "interpretation": "Admission reasons are close across arms (shadow capacity_wait 31, active 34); the entire difference is at dispatch (shadow normal 69; active normal 35 / rescue_window 30 / bg_reserved 4). Starvation and p95 gains come from scored dispatch + hard guardrails, not from admission."
+}

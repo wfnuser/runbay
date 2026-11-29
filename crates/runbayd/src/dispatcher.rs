@@ -196,10 +196,11 @@ impl DispatchQueue {
         }
     }
 
-    /// Release a slot that was popped but not actually used (e.g. the AIMD cap
-    /// vetoed the dispatch). Pushing to the front restores the exact slot order
-    /// so the reserved-bg slot stays at the head; `release` would rotate the
-    /// ring and could hide the reserved slot from the next reserve check.
+    /// Release a slot that was popped but could not be used because no
+    /// concurrency permit was available. Pushing to the front restores the
+    /// exact slot order so the reserved-bg slot stays at the head for the
+    /// next drain. Note: an AIMD soft-cap veto uses `release` instead, which
+    /// rotates the slot to the back so the next free slot can be tried.
     pub fn release_front(&mut self, slot_id: usize) {
         if let Some(s) = self.slots.get_mut(slot_id) {
             s.busy = false;
