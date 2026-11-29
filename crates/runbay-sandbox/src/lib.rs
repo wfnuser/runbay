@@ -304,6 +304,12 @@ impl MacOSSeatbeltSandbox {
             "(allow default)".to_string(),
             // Default-deny ALL host filesystem writes globally!
             "(deny file-write*)".to_string(),
+            // Apps opened through LaunchServices are started by launchd outside
+            // this sandbox, so `open(1)` / LSOpen* would escape every rule below.
+            "(deny lsopen)".to_string(),
+            "(deny appleevent-send)".to_string(),
+            "(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))"
+                .to_string(),
             // Deny reads across pool root (isolates sibling worker runs)
             format!("(deny file-read* (subpath \"{pool}\"))"),
         ];
@@ -1004,6 +1010,8 @@ mod tests {
         let profile = sb.build_profile(&tmp.path().join("pool/ws"), &SandboxRunOptions::default());
         assert!(profile.contains("(deny file-write*)"));
         assert!(profile.contains("(allow file-write* (literal \"/dev/null\"))"));
+        assert!(profile.contains("(deny lsopen)"));
+        assert!(profile.contains("(deny appleevent-send)"));
     }
 
     #[test]
