@@ -126,3 +126,138 @@ fn sandboxed_worker_cannot_start_programs_through_launchservices() {
         "open(1) should be refused inside the sandbox"
     );
 }
+
+#[test]
+fn sandboxed_worker_cannot_write_host_preferences_via_cfprefsd() {
+    struct PrefCleanup {
+        domain: String,
+        plist: Option<PathBuf>,
+    }
+    impl Drop for PrefCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("/usr/bin/defaults")
+                .args(["delete", &self.domain])
+                .output();
+            if let Some(ref p) = self.plist {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = tmp.path().join("pool");
+    let ws = pool.join("run-1/ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let sandbox = MacOSSeatbeltSandbox::new(&pool, &[]);
+    if !sandbox.is_available() {
+        eprintln!("SKIP: sandbox-exec unavailable");
+        return;
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let domain = format!("local.runbay.test.pref.{}.{nanos}", std::process::id());
+    let host_plist = std::env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join("Library/Preferences")
+            .join(format!("{domain}.plist"))
+    });
+    let _cleanup = PrefCleanup {
+        domain: domain.clone(),
+        plist: host_plist.clone(),
+    };
+
+    // Positive control: confirm host `defaults write` works in this session, then delete it.
+    let host_ok =
+        succeeds(Command::new("/usr/bin/defaults").args(["write", &domain, "probe", "host"]))
+            && Command::new("/usr/bin/defaults")
+                .args(["read", &domain, "probe"])
+                .output()
+                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "host")
+                .unwrap_or(false);
+    let _ = Command::new("/usr/bin/defaults")
+        .args(["delete", &domain])
+        .output();
+    if let Some(ref p) = host_plist {
+        let _ = fs::remove_file(p);
+    }
+    if !host_ok {
+        eprintln!("SKIP: host cfprefsd unavailable in this session");
+        return;
+    }
+
+    let result = sandbox
+        .run(
+            &[
+                "/usr/bin/defaults".into(),
+                "write".into(),
+                domain.clone(),
+                "probe".into(),
+                "escaped".into(),
+            ],
+            &ws,
+            &SandboxRunOptions::default(),
+        )
+        .unwrap();
+    assert!(result.sandbox_enforced);
+    assert_ne!(
+        result.returncode, 0,
+        "defaults write via cfprefsd must be denied inside the sandbox"
+    );
+    let host_read = Command::new("/usr/bin/defaults")
+        .args(["read", &domain, "probe"])
+        .output()
+        .unwrap();
+    assert!(
+        !host_read.status.success(),
+        "sandboxed worker wrote host preference via cfprefsd: {}",
+        String::from_utf8_lossy(&host_read.stdout)
+    );
+    if let Some(ref p) = host_plist {
+        assert!(
+            !p.exists(),
+            "host preference plist must not be created from inside sandbox: {}",
+            p.display()
+        );
+    }
+}
+
+#[test]
+fn sandboxed_worker_cannot_read_host_pasteboard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = tmp.path().join("pool");
+    let ws = pool.join("run-1/ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let sandbox = MacOSSeatbeltSandbox::new(&pool, &[]);
+    if !sandbox.is_available() {
+        eprintln!("SKIP: sandbox-exec unavailable");
+        return;
+    }
+
+    // Positive control: skip cleanly on headless hosts with no Aqua pasteboard service.
+    if !succeeds(&mut Command::new("/usr/bin/pbpaste")) {
+        eprintln!("SKIP: host pasteboard unavailable in this session");
+        return;
+    }
+
+    let result = sandbox
+        .run(
+            &["/usr/bin/pbpaste".into()],
+            &ws,
+            &SandboxRunOptions::default(),
+        )
+        .unwrap();
+    assert!(result.sandbox_enforced);
+    assert_ne!(
+        result.returncode, 0,
+        "pbpaste must be denied inside the sandbox"
+    );
+    assert!(
+        result.stdout.is_empty(),
+        "sandboxed worker read host pasteboard"
+    );
+}

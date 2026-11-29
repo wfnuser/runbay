@@ -306,9 +306,20 @@ impl MacOSSeatbeltSandbox {
             "(deny file-write*)".to_string(),
             // Apps opened through LaunchServices are started by launchd outside
             // this sandbox, so `open(1)` / LSOpen* would escape every rule below.
+            // Also block Mach IPC channels that bypass `(deny file-write*)` or
+            // leak host desktop state (`cfprefsd` writes, host pasteboard, launchd
+            // job creation, LaunchServices v2 `lsd.*`, background login items).
             "(deny lsopen)".to_string(),
             "(deny appleevent-send)".to_string(),
-            "(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))"
+            "(deny user-preference-write)".to_string(),
+            "(deny distributed-notification-post)".to_string(),
+            "(deny job-creation)".to_string(),
+            "(deny mach-lookup \
+                (global-name \"com.apple.coreservices.launchservicesd\") \
+                (global-name \"com.apple.coreservices.appleevents\") \
+                (global-name \"com.apple.pasteboard.1\") \
+                (global-name \"com.apple.backgroundtaskmanagementagent\") \
+                (global-name-prefix \"com.apple.lsd.\"))"
                 .to_string(),
             // Deny reads across pool root (isolates sibling worker runs)
             format!("(deny file-read* (subpath \"{pool}\"))"),
@@ -1012,6 +1023,11 @@ mod tests {
         assert!(profile.contains("(allow file-write* (literal \"/dev/null\"))"));
         assert!(profile.contains("(deny lsopen)"));
         assert!(profile.contains("(deny appleevent-send)"));
+        assert!(profile.contains("(deny user-preference-write)"));
+        assert!(profile.contains("(deny distributed-notification-post)"));
+        assert!(profile.contains("(deny job-creation)"));
+        assert!(profile.contains("com.apple.pasteboard.1"));
+        assert!(profile.contains("com.apple.lsd."));
     }
 
     #[test]
