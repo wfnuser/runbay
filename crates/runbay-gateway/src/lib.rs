@@ -410,13 +410,13 @@ async fn handle_request(
                 Bytes::from_static(br#"{"error":"token_revoked_during_request"}"#),
             );
         }
-        collected = req.into_body().collect() => {
+        collected = collect_limited(req.into_body(), MAX_REQUEST_BODY_BYTES) => {
             match collected {
-                Ok(b) => b.to_bytes(),
-                Err(e) => {
+                Ok(b) => b,
+                Err((status, error)) => {
                     return json_response(
-                        StatusCode::BAD_REQUEST,
-                        Bytes::from(serde_json::json!({"error": e.to_string()}).to_string()),
+                        status,
+                        Bytes::from(serde_json::json!({"error": error}).to_string()),
                     );
                 }
             }
@@ -767,6 +767,29 @@ fn cached_tokens_from_usage(u: &serde_json::Value) -> u64 {
     u.get("prompt_cache_hit_tokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(0)
+}
+
+/// Largest request body a sandboxed run may send. Matches Anthropic's
+/// documented request limit; without a cap a run token could make the host
+/// daemon buffer an unbounded body in memory.
+const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+async fn collect_limited<B>(
+    body: B,
+    limit: usize,
+) -> std::result::Result<Bytes, (StatusCode, String)>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match http_body_util::Limited::new(body, limit).collect().await {
+        Ok(b) => Ok(b.to_bytes()),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request_body_exceeds_{limit}_bytes"),
+        )),
+        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+    }
 }
 
 /// Token usage carried by one response body or one SSE `data:` payload.
@@ -1182,6 +1205,15 @@ mod tests {
             extract_usage_from_json(cold.to_string().as_bytes()),
             (100, 0, 4)
         );
+    }
+
+    #[tokio::test]
+    async fn test_request_body_is_capped() {
+        let body = |n: usize| Full::new(Bytes::from(vec![b'x'; n]));
+        assert_eq!(collect_limited(body(16), 16).await.unwrap().len(), 16);
+        let (status, error) = collect_limited(body(17), 16).await.unwrap_err();
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(error.contains("16"), "{error}");
     }
 
     #[test]
