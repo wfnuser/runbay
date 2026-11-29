@@ -1626,13 +1626,45 @@ impl DaemonSupervisor {
 
 pub fn write_control_token_file(state_dir: &Path, token: &str) -> Result<PathBuf> {
     let dir = state_dir.join("control");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join("control.token");
-    fs::write(&path, format!("{token}\n"))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&dir)?;
+    }
+    let path = dir.join("control.token");
+    // Create the file private from its first byte with a unique CSPRNG name
+    // and rename it over any old copy: writing first and chmod-ing after left
+    // the token briefly readable by other local users under a permissive umask,
+    // and a PID-only temp name would collide across concurrent threads.
+    let tmp = dir.join(format!(
+        "{}.tmp",
+        crate::auth::generate_csprng_token(".control.token.")
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_and_swap = || -> Result<()> {
+        let mut file = opts.open(&tmp)?;
+        std::io::Write::write_all(&mut file, format!("{token}\n").as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    };
+    if let Err(err) = write_and_swap() {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     Ok(path)
 }
@@ -1640,6 +1672,47 @@ pub fn write_control_token_file(state_dir: &Path, token: &str) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn control_token_file_is_private_and_replaces_old_copies() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let old = tmp.path().join("control/control.token");
+        fs::create_dir_all(old.parent().unwrap())?;
+        fs::set_permissions(old.parent().unwrap(), fs::Permissions::from_mode(0o755))?;
+        fs::write(&old, "stale\n")?;
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o644))?;
+
+        let path = write_control_token_file(tmp.path(), "rb_ctl_secret")?;
+        assert_eq!(path, old);
+        assert_eq!(fs::read_to_string(&path)?, "rb_ctl_secret\n");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())?.permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Concurrent writes from the same process must not collide on temp names.
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let root = tmp.path().to_path_buf();
+                std::thread::spawn(move || {
+                    write_control_token_file(&root, &format!("rb_ctl_secret_{i}"))
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread panicked")?;
+        }
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name() != "control.token")
+            .collect();
+        assert!(leftovers.is_empty(), "temporary token file left behind");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn delete_timeout_preserves_workspace_for_retry() -> Result<()> {
