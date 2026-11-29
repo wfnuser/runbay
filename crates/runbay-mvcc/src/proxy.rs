@@ -2,7 +2,6 @@ use anyhow::{anyhow, Result};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,56 +11,49 @@ use std::time::Instant;
 
 static NEXT_PROXY_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
-    /// Per-thread cache of read-only `immutable=1` SQLite connections to finalized MVCC snapshot DBs.
-    /// Keyed by `(proxy_instance_id, rev, db_path)` so reusing a proxy directory across stores or
-    /// proxy generations can NEVER serve a stale SQLite file descriptor from an earlier store!
-    static RO_SNAPSHOT_CONNS: RefCell<HashMap<(u64, u64, PathBuf), Connection>> = RefCell::new(HashMap::new());
-}
-
-fn with_readonly_snapshot_conn<T, F>(
-    proxy_instance_id: u64,
-    rev: u64,
-    db_path: &Path,
-    f: F,
-) -> Result<T>
-where
-    F: FnOnce(&Connection) -> Result<T>,
-{
-    crate::derived::init_sqlite_high_concurrency();
-    RO_SNAPSHOT_CONNS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        let key = (proxy_instance_id, rev, db_path.to_path_buf());
-        if !map.contains_key(&key) {
-            let uri = format!(
-                "file:{}?mode=ro&immutable=1",
-                db_path.to_string_lossy()
-            );
-            let conn = Connection::open_with_flags(
-                &uri,
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | OpenFlags::SQLITE_OPEN_URI
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            let _ = conn.execute_batch(
-                "PRAGMA mmap_size = 67108864; PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;",
-            );
-            map.insert(key.clone(), conn);
-        }
-        let conn = map.get(&key).expect("inserted above");
-        f(conn)
-    })
-}
-
 use crate::derived::{
     build_fts_query, search_connection, DerivedWorkspaceIndexLayer, FrozenEncoderState, SearchHit,
 };
 use crate::store::MVCCWorkspaceStore;
 
-#[derive(Clone)]
 struct PinnedSnapshotHandle {
     db_path: PathBuf,
     encoder: Arc<FrozenEncoderState>,
+    idle: Mutex<Vec<Connection>>,
+    results: RwLock<HashMap<(String, usize), Vec<SearchHit>>>,
+}
+
+impl PinnedSnapshotHandle {
+    fn search(&self, text: &str, k: usize) -> Result<Vec<SearchHit>> {
+        let idle = self.idle.lock().pop();
+        let conn = if let Some(c) = idle {
+            c
+        } else {
+            let mut uri = String::from("file:");
+            for &b in self.db_path.as_os_str().as_encoded_bytes() {
+                if b.is_ascii_alphanumeric() || b"/._-~".contains(&b) {
+                    uri.push(b as char);
+                } else {
+                    use std::fmt::Write;
+                    write!(uri, "%{b:02X}")?;
+                }
+            }
+            uri.push_str("?mode=ro&immutable=1");
+            let c = Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            c.execute_batch(
+                "PRAGMA mmap_size=67108864; PRAGMA cache_size=-16384; PRAGMA temp_store=MEMORY;",
+            )?;
+            c
+        };
+        let hits = search_connection(&conn, &self.encoder, text, k)?;
+        self.idle.lock().push(conn);
+        Ok(hits)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,7 +88,8 @@ pub struct QueryResult {
 struct ActiveWriterState {
     active_rev: u64,
     layer: DerivedWorkspaceIndexLayer,
-    incremental_refresh_latencies_ms: Vec<f64>,
+    refresh_count: u64,
+    refresh_total_ms: f64,
 }
 
 /// L2 Out-of-Sandbox Shared Versioned Derived Index & Tool-Cache Proxy.
@@ -112,8 +105,7 @@ pub struct SharedOutOfSandboxDerivedProxy {
     proxy_dir: PathBuf,
     store: Arc<MVCCWorkspaceStore>,
     writer: Mutex<ActiveWriterState>,
-    pinned_snapshots: RwLock<HashMap<u64, PinnedSnapshotHandle>>,
-    tool_result_cache: RwLock<HashMap<(u64, String), Vec<SearchHit>>>,
+    pinned_snapshots: Arc<RwLock<HashMap<u64, Arc<PinnedSnapshotHandle>>>>,
     pub initial_build_ms: f64,
     tool_cache_hits: AtomicU64,
     tool_cache_misses: AtomicU64,
@@ -135,8 +127,8 @@ impl SharedOutOfSandboxDerivedProxy {
             max_vocab,
         )?;
         let snap0 = store
-            .get_snapshot(0)
-            .ok_or_else(|| anyhow!("missing rev 0 snapshot"))?;
+            .pin_snapshot(Some(0))
+            .or_else(|_| store.pin_snapshot(None))?;
         let stats = layer.rebuild_all(&snap0.root_dir, &snap0.snapshot_id)?;
 
         Ok(Self {
@@ -144,12 +136,12 @@ impl SharedOutOfSandboxDerivedProxy {
             proxy_dir,
             store,
             writer: Mutex::new(ActiveWriterState {
-                active_rev: 0,
+                active_rev: snap0.rev,
                 layer,
-                incremental_refresh_latencies_ms: Vec::new(),
+                refresh_count: 0,
+                refresh_total_ms: 0.0,
             }),
-            pinned_snapshots: RwLock::new(HashMap::new()),
-            tool_result_cache: RwLock::new(HashMap::new()),
+            pinned_snapshots: Arc::default(),
             initial_build_ms: stats.build_ms,
             tool_cache_hits: AtomicU64::new(0),
             tool_cache_misses: AtomicU64::new(0),
@@ -186,9 +178,38 @@ impl SharedOutOfSandboxDerivedProxy {
         )
     }
 
+    // Caller holds a lease on rev until its DB, connection pool and result cache are registered.
+    fn publish_handle(
+        &self,
+        rev: u64,
+        path: PathBuf,
+        encoder: Arc<FrozenEncoderState>,
+    ) -> Arc<PinnedSnapshotHandle> {
+        let handle = Arc::new(PinnedSnapshotHandle {
+            db_path: path.clone(),
+            encoder,
+            idle: Mutex::default(),
+            results: RwLock::default(),
+        });
+        self.pinned_snapshots
+            .write()
+            .insert(rev, Arc::clone(&handle));
+        let cache = Arc::downgrade(&self.pinned_snapshots);
+        self.store.track_backup(
+            rev,
+            path,
+            Box::new(move || {
+                if let Some(cache) = cache.upgrade() {
+                    cache.write().remove(&rev);
+                }
+            }),
+        );
+        handle
+    }
+
     /// Ensure an immutable snapshot-safe DB exists for `target_rev` (advancing `active_rev`
     /// incrementally if needed, and atomically backing up active leases via SQLite online backup).
-    fn ensure_snapshot_handle(&self, target_rev: u64) -> Result<(PinnedSnapshotHandle, f64)> {
+    fn ensure_snapshot_handle(&self, target_rev: u64) -> Result<(Arc<PinnedSnapshotHandle>, f64)> {
         // Fast path: already materialized immutable snapshot for `target_rev` (zero writer lock!)
         if let Some(handle) = self.pinned_snapshots.read().get(&target_rev) {
             return Ok((handle.clone(), 0.0));
@@ -209,10 +230,8 @@ impl SharedOutOfSandboxDerivedProxy {
                 .get_snapshot(target_rev)
                 .ok_or_else(|| anyhow!("unknown historical revision {target_rev}"))?;
             let hist_path = self.snapshot_db_path(target_rev);
-            let tmp_build_path = hist_path.with_extension("build.sqlite");
-            if tmp_build_path.exists() {
-                let _ = fs::remove_file(&tmp_build_path);
-            }
+            let build_dir = tempfile::tempdir_in(&self.proxy_dir)?;
+            let tmp_build_path = build_dir.path().join("index.sqlite");
             let frozen_enc = w.layer.encoder();
             let mut hist = DerivedWorkspaceIndexLayer::open(
                 &tmp_build_path,
@@ -227,30 +246,15 @@ impl SharedOutOfSandboxDerivedProxy {
             // Atomically snapshot to finalized immutable path before publishing handle
             hist.backup_to(&hist_path)?;
             drop(hist);
-            let _ = fs::remove_file(&tmp_build_path);
-            let _ = fs::remove_file(format!("{}-wal", tmp_build_path.display()));
-            let _ = fs::remove_file(format!("{}-shm", tmp_build_path.display()));
 
-            let handle = PinnedSnapshotHandle {
-                db_path: hist_path,
-                encoder: frozen_enc,
-            };
-            self.pinned_snapshots
-                .write()
-                .insert(target_rev, handle.clone());
+            let handle = self.publish_handle(target_rev, hist_path, frozen_enc);
             return Ok((handle, 0.0));
         }
 
         if target_rev == w.active_rev {
             let hist_path = self.snapshot_db_path(target_rev);
             w.layer.backup_to(&hist_path)?;
-            let handle = PinnedSnapshotHandle {
-                db_path: hist_path,
-                encoder: w.layer.encoder(),
-            };
-            self.pinned_snapshots
-                .write()
-                .insert(target_rev, handle.clone());
+            let handle = self.publish_handle(target_rev, hist_path, w.layer.encoder());
             return Ok((handle, 0.0));
         }
 
@@ -260,83 +264,79 @@ impl SharedOutOfSandboxDerivedProxy {
         if self.store.active_leases_for(cur_active) > 0
             && !self.pinned_snapshots.read().contains_key(&cur_active)
         {
-            let hist_path = self.snapshot_db_path(cur_active);
-            w.layer.backup_to(&hist_path)?;
-            let handle = PinnedSnapshotHandle {
-                db_path: hist_path,
-                encoder: w.layer.encoder(),
-            };
-            self.pinned_snapshots.write().insert(cur_active, handle);
+            if let Ok(_pin) = self.store.pin_snapshot(Some(cur_active)) {
+                let hist_path = self.snapshot_db_path(cur_active);
+                w.layer.backup_to(&hist_path)?;
+                self.publish_handle(cur_active, hist_path, w.layer.encoder());
+            }
         }
 
-        let (changed, deleted) = self.store.diff_between(cur_active, target_rev)?;
         let snap = self
             .store
             .get_snapshot(target_rev)
             .ok_or_else(|| anyhow!("unknown target revision {target_rev}"))?;
-        let mut all_paths = changed;
-        all_paths.extend(deleted);
-
         let t0 = Instant::now();
-        w.layer
-            .refresh_incremental(&snap.root_dir, &snap.snapshot_id, &all_paths)?;
+        if let Ok((mut paths, deleted)) = self.store.diff_between(cur_active, target_rev) {
+            paths.extend(deleted);
+            w.layer
+                .refresh_incremental(&snap.root_dir, &snap.snapshot_id, &paths)?;
+        } else {
+            // The writer may have been idle longer than the retention window.
+            let encoder = w.layer.encoder();
+            w.layer
+                .rebuild_all_with_frozen_encoder(&snap.root_dir, &snap.snapshot_id, encoder)?;
+        }
         let dt_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
         w.active_rev = target_rev;
-        w.incremental_refresh_latencies_ms.push(dt_ms);
+        w.refresh_count += 1;
+        w.refresh_total_ms += dt_ms;
 
         let hist_path = self.snapshot_db_path(target_rev);
         w.layer.backup_to(&hist_path)?;
-        let handle = PinnedSnapshotHandle {
-            db_path: hist_path,
-            encoder: w.layer.encoder(),
-        };
-        self.pinned_snapshots
-            .write()
-            .insert(target_rev, handle.clone());
+        let handle = self.publish_handle(target_rev, hist_path, w.layer.encoder());
         Ok((handle, dt_ms))
     }
 
     /// Snapshot-pinned query with revision-keyed result cache.
     /// Once `target_rev` is materialized, readers execute on read-only SQLite connections
-    /// completely lock-free across OS threads!
+    /// independently of the writer while holding a lease.
     pub fn query_at_revision(
         &self,
         target_rev: u64,
         query_text: &str,
         top_k: usize,
     ) -> Result<QueryResult> {
-        let cache_key = (target_rev, format!("{query_text}|{top_k}"));
-        if let Some(cached) = self.tool_result_cache.read().get(&cache_key) {
+        let _pin = self.store.pin_snapshot(Some(target_rev))?;
+        let (handle, refresh_ms) = self.ensure_snapshot_handle(target_rev)?;
+        let key = (query_text.to_owned(), top_k);
+        if let Some(hits) = handle.results.read().get(&key) {
             self.tool_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(QueryResult {
-                hits: cached.clone(),
-                refresh_ms: 0.0,
+                hits: hits.clone(),
+                refresh_ms,
                 cache_hit: true,
             });
         }
         self.tool_cache_misses.fetch_add(1, Ordering::Relaxed);
-        let hits = self.query_at_revision_uncached(target_rev, query_text, top_k)?;
-        self.tool_result_cache
-            .write()
-            .insert(cache_key, hits.hits.clone());
-        Ok(hits)
+        let hits = handle.search(query_text, top_k)?;
+        handle.results.write().insert(key, hits.clone());
+        Ok(QueryResult {
+            hits,
+            refresh_ms,
+            cache_hit: false,
+        })
     }
 
-    /// Direct uncached snapshot-pinned query executing lock-free on thread-local `immutable=1`
-    /// read-only SQLite connections (zero `open(2)` / `fcntl` lock overhead across OS threads).
+    /// Read from an immutable snapshot using a per-revision connection pool.
     pub fn query_at_revision_uncached(
         &self,
         target_rev: u64,
         query_text: &str,
         top_k: usize,
     ) -> Result<QueryResult> {
+        let _pin = self.store.pin_snapshot(Some(target_rev))?;
         let (handle, refresh_ms) = self.ensure_snapshot_handle(target_rev)?;
-        let hits = with_readonly_snapshot_conn(
-            self.proxy_instance_id,
-            target_rev,
-            &handle.db_path,
-            |conn| search_connection(conn, &handle.encoder, query_text, top_k),
-        )?;
+        let hits = handle.search(query_text, top_k)?;
         Ok(QueryResult {
             hits,
             refresh_ms,
@@ -346,6 +346,7 @@ impl SharedOutOfSandboxDerivedProxy {
 
     /// Explicitly advance active_rev to `target_rev` (incremental delta sync) and return refresh latency in ms.
     pub fn sync_to_revision(&self, target_rev: u64) -> Result<f64> {
+        let _pin = self.store.pin_snapshot(Some(target_rev))?;
         let (_, dt_ms) = self.ensure_snapshot_handle(target_rev)?;
         Ok(dt_ms)
     }
@@ -359,15 +360,11 @@ impl SharedOutOfSandboxDerivedProxy {
         &self,
         sample_queries: &[&str],
     ) -> Result<EquivalenceReport> {
-        let snap = self.store.latest_snapshot();
+        let snap = self.store.pin_snapshot(None)?;
         let (inc_handle, _) = self.ensure_snapshot_handle(snap.rev)?;
 
-        let fresh_db = self
-            .proxy_dir
-            .join(format!("verify_fresh_rev_{}.sqlite", snap.rev));
-        if fresh_db.exists() {
-            let _ = fs::remove_file(&fresh_db);
-        }
+        let scratch = tempfile::tempdir_in(&self.proxy_dir)?;
+        let fresh_db = scratch.path().join("verify.sqlite");
         let mut fresh_layer = DerivedWorkspaceIndexLayer::open(
             &fresh_db,
             inc_handle.encoder.dim,
@@ -435,11 +432,10 @@ impl SharedOutOfSandboxDerivedProxy {
 
         let mean_inc = {
             let w = self.writer.lock();
-            if w.incremental_refresh_latencies_ms.is_empty() {
+            if w.refresh_count == 0 {
                 0.0
             } else {
-                let sum: f64 = w.incremental_refresh_latencies_ms.iter().sum();
-                ((sum / w.incremental_refresh_latencies_ms.len() as f64) * 1000.0).round() / 1000.0
+                ((w.refresh_total_ms / w.refresh_count as f64) * 1000.0).round() / 1000.0
             }
         };
 

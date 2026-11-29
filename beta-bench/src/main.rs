@@ -454,7 +454,7 @@ fn run_concurrent_mvcc_throughput(work_dir: &Path) -> Result<serde_json::Value> 
             let p = Arc::clone(&proxy);
             let b = Arc::clone(&barrier);
             handles.push(thread::spawn(move || -> Result<Vec<f64>> {
-                // Warm thread-local immutable read-only SQLite handles for rev=0 and rev=1
+                // Warm pooled immutable read-only SQLite handles for rev=0 and rev=1
                 let _ = p.query_at_revision_uncached(0, "latency budget", 5)?;
                 let _ = p.query_at_revision_uncached(1, "latency budget", 5)?;
                 b.wait();

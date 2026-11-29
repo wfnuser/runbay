@@ -1,0 +1,4 @@
+{"case":"memory","file_PSS_KiB":81920,"file_RSS_KiB":81920,"input_MiB":4,"mode":"private","total_process_PSS_KiB":208443,"unique_inodes":20,"workers":20}
+{"case":"memory","file_PSS_KiB":4080,"file_RSS_KiB":81920,"input_MiB":4,"mode":"shared","total_process_PSS_KiB":130604,"unique_inodes":1,"workers":20}
+{"case":"memory","file_PSS_KiB":204800,"file_RSS_KiB":204800,"input_MiB":4,"mode":"private","total_process_PSS_KiB":514341,"unique_inodes":50,"workers":50}
+{"case":"memory","file_PSS_KiB":4050,"file_RSS_KiB":204800,"input_MiB":4,"mode":"shared","total_process_PSS_KiB":313610,"unique_inodes":1,"workers":50}

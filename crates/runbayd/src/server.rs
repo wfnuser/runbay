@@ -141,10 +141,18 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn map_domain_error(err: anyhow::Error) -> BoxedResponse {
+pub(super) fn map_domain_error(err: anyhow::Error) -> BoxedResponse {
     let msg = err.to_string();
     if msg.starts_with("NOT_FOUND:") {
         error_resp(StatusCode::NOT_FOUND, "not_found", msg)
+    } else if msg.starts_with("AGENT_DELETE_FAILED:") {
+        error_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agent_delete_failed",
+            msg,
+        )
+    } else if msg.starts_with("AGENT_BUSY:") {
+        error_resp(StatusCode::CONFLICT, "agent_busy", msg)
     } else if msg.starts_with("AGENT_EXISTS:") {
         error_resp(StatusCode::CONFLICT, "agent_exists", msg)
     } else if msg.starts_with("WORKSPACE_FORBIDDEN:") {
@@ -425,7 +433,7 @@ async fn stream_run_sse(
             return;
         }
 
-        let Some((mut bcast_rx, done_notify)) = live_sub else {
+        let Some((mut bcast_rx, mut finished)) = live_sub else {
             // Run finished right before subscribe; drain any remaining persisted events and exit.
             if let Ok(tail) = sup.store.list_events_after(&run_id, last_seq) {
                 for ev in tail {
@@ -500,7 +508,7 @@ async fn stream_run_sse(
                         }
                     }
                 }
-                _ = done_notify.notified() => {
+                _ = finished.changed() => {
                     if let Ok(tail) = sup.store.list_events_after(&run_id, last_seq) {
                         for ev in tail {
                             if ev.seq > last_seq {

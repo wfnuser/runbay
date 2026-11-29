@@ -1,0 +1,2 @@
+{"case":"fork","files":1000,"filesystem":"ext4","isolated":true,"latencies_ms":[0.603,1.112,1.561,1.998],"methods":["linux_overlayfs"],"namespace":"mapped user and mount","wall_ms":2.042772,"workers":4}
+{"case":"fork","files":1000,"filesystem":"tmpfs","isolated":true,"latencies_ms":[3.138,6.248,9.028,11.403],"methods":["linux_fuse_overlayfs"],"namespace":"ordinary user","wall_ms":11.479595,"workers":4}

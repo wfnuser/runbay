@@ -18,7 +18,7 @@ Runbay provides an authenticated loopback execution daemon (`runbayd`) over HTTP
 | Runtime Adapters | **Implemented (`one_shot`)** | `codex`, `claude` (Claude Code), and `pi` CLI adapters through the secretless gateway on macOS; TCP-only CLI adapters fail closed on Linux `--unshare-net`. Opt-in `--enable-fixture-adapter` deterministic worker for tests/CI. See [Claude and Pi](#claude-code-and-pi) for installation and limits. |
 | Cross-Platform OS Sandbox (`runbay-sandbox`) | **Implemented** | macOS Seatbelt (`sandbox-exec`) with loopback TCP gateway allowlist; Linux bubblewrap or native Landlock + seccomp with a private network namespace and a bound Unix-domain-socket gateway (fails closed if TCP loopback is requested with `allow_network=false`) |
 | Secretless Model Gateway (`runbay-gateway`) | **Implemented** | OpenAI-compatible routes and Anthropic `/v1/messages` over TCP loopback + Unix socket; real keys injected only on outbound hops, 256-bit `rb_*` tokens, route/model allowlists, immediate revocation, and no upstream redirects |
-| Three-Layer MVCC / CoW Store (`runbay-mvcc`) | **Implemented** | L0 CAS hardlinks, L1 APFS `clonefile(2)` / Linux `FICLONE` CoW snapshots & branching, L2 shared SQLite FTS5 + dense index |
+| Three-Layer MVCC / CoW Store (`runbay-mvcc`) | **Implemented** | L0 CAS hardlinks, L1 isolated branches and lease-aware snapshot GC, L2 versioned SQLite FTS5 + dense index. Registered source trees refresh through native file events. [Storage design and measurements](docs/storage.md) |
 | Policy Scheduler (`runbay-scheduler`) | **Live primitives + Simulated policies** | `CancelToken` and `GuardedRunSink` are live in `runbayd`; `fifo` / `priority_aging` / `warm_env_affinity` / `dual_cache_ttl_aware` are currently discrete-event simulations in `beta-bench` |
 | Hot / Warm / Cold Process Pool & Native Duplex Resume | **Planned** | Tracked in [Issue #1](https://github.com/wfnuser/runbay/issues/1) and [Issue #5](https://github.com/wfnuser/runbay/issues/5) |
 | Speculative Workspace Branch HTTP APIs (`/workspaces/*`) | **Planned** | Library primitives exist in `runbay-mvcc`; HTTP routes tracked in [Issue #2](https://github.com/wfnuser/runbay/issues/2) |
@@ -55,7 +55,7 @@ GET    /runs/:run_id/events     SSE event stream with Last-Event-ID / ?after_seq
 | `codex` One-Shot Adapter (Gateway Mode) | Supported (`codex exec --json --ephemeral` via Seatbelt TCP loopback gateway) | Fails closed when `allow_network=false` (Codex CLI requires TCP loopback, not Unix sockets) |
 | `claude` / `pi` One-Shot Adapters | Supported through an Anthropic-compatible gateway | Fails closed; these CLIs require TCP rather than the isolated Unix socket channel |
 | Per-run CPU, memory and task limits | Unavailable | Optional delegated cgroup v2 subtree |
-| L1 CoW Cloning | `clonefile(2)` (APFS) | `ioctl(FICLONE)` (Btrfs/XFS) / fallback copy |
+| L1 CoW Cloning | `clonefile(2)` (APFS) | ext4/tmpfs branches use kernel OverlayFS or `fuse-overlayfs`. Btrfs/XFS use `FICLONE`. A full copy is available as fallback. |
 | L0 CAS Hardlink Sharing & L2 MVCC Index | Supported | Supported |
 
 ---

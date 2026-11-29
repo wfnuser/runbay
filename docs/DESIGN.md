@@ -82,7 +82,7 @@ GET    /runs/:run_id/events         bounded SSE stream with Last-Event-ID / ?aft
 ```text
 POST   /agents/:id/wake             content-free wake notification
 POST   /runs/:run_id/steer          inject a steer message into a duplex/hot turn
-POST   /workspaces/:id/fork         O(1) CoW fork of workspace snapshot -> branch_id
+POST   /workspaces/:id/fork         fork isolated workspace from snapshot -> branch_id
 POST   /workspaces/:id/commit       atomically commit winning branch & abort siblings
 POST   /workspaces/:id/abort        discard speculative branch workspace
 ```
@@ -120,14 +120,15 @@ trait RuntimeAdapter {
 
 1. **L0 Content-Addressed Store**: immutable `0o444` blobs indexed by SHA-256 and materialized via hardlinks so *N* concurrent workspaces share a single physical inode and OS page-cache copy.
 2. **L1 Copy-on-Write Snapshots & Speculative Branching**:
-   - Uses APFS `clonefile(2)` on macOS and `ioctl(FICLONE)` / `--reflink` on Linux (with clean recursive copy fallback on filesystems without reflinks).
+   - On ext4/tmpfs, branch creation mounts the immutable revision as an overlay lower with a private writable upper. Other paths use APFS `clonefile(2)`, Linux `FICLONE`, or a copy fallback. Published revisions are materialized.
    - Enforces canonical relative path normalization and root containment (rejecting traversal, absolute paths, and escaping symlinks).
    - RAII `SnapshotLease` guarantees pinned readers (`rev = k`) never observe concurrent mutations (`rev = k+1, k+2`) and automatically releases leases on drop.
+   - The daemon mirrors registered source trees using FSEvents or inotify and pins each run at admission. The store reclaims history beyond its retention window after the last reader or overlay dependency releases it.
    - Speculative `fork_branch_group` + First-Valid-Commit-Wins `try_atomic_commit_branch` atomically publishes the winning branch via CAS (`base_rev == current_rev`) and fires sibling cancellation hooks outside the store lock.
 3. **L2 Shared Versioned Derived Index**:
    - Out-of-sandbox SQLite FTS5 + dense projection index updated incrementally (`O(delta)`).
    - Uses SQLite's online backup API (`rusqlite::backup::Backup`) + atomic rename to create WAL-complete immutable historical snapshots scoped by proxy generation ID.
-   - Readers query finalized snapshots via thread-local `mode=ro&immutable=1` + `mmap_size` connections with `SQLITE_CONFIG_MEMSTATUS=0` for lock-free multi-core throughput.
+   - Each retained revision pools `mode=ro&immutable=1` SQLite connections and cached results. A query holds a lease and checks out a connection, then searches without the writer lock. GC closes the idle connections when the revision expires. [Storage experiments and reproduction](storage.md)
 
 ---
 

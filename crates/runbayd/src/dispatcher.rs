@@ -15,12 +15,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit};
 
-/// Handed to a waiting run task when the dispatcher picks it.
-pub struct DispatchTicket {
-    pub permit: OwnedSemaphorePermit,
-    pub slot_id: usize,
-}
-
 pub struct DispatchEntry {
     pub meta: SubmitMeta,
     pub enqueued_at: f64,
@@ -29,7 +23,7 @@ pub struct DispatchEntry {
     /// Set once `defer_until` has passed (or the rescue window forces it).
     pub escalated: bool,
     pub from_defer: bool,
-    pub ticket: oneshot::Sender<DispatchTicket>,
+    pub ticket: oneshot::Sender<SlotGuard>,
 }
 
 /// Slot occupancy + warm-env affinity memory (design §4.2 worker context).
@@ -418,7 +412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slot_guard_drop_releases_permit_slot_and_wakes_dispatch() {
+    async fn unclaimed_dispatch_ticket_releases_permit_slot_and_wakes_dispatch() {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
         let notify = Arc::new(Notify::new());
         let queue = Arc::new(parking_lot::Mutex::new(DispatchQueue::new(1, 0)));
@@ -427,7 +421,13 @@ mod tests {
         assert_eq!(queue.lock().free_slot_count(), 0);
 
         let guard = SlotGuard::new(Arc::clone(&queue), slot, permit, Arc::clone(&notify));
-        drop(guard);
+        let (ticket, receiver) = oneshot::channel();
+        let waiting = DispatchEntry {
+            ticket,
+            ..entry("r1", "interactive", 0.0, None)
+        };
+        assert!(waiting.ticket.send(guard).is_ok());
+        drop(receiver);
 
         assert_eq!(semaphore.available_permits(), 1, "permit must be released");
         assert_eq!(queue.lock().free_slot_count(), 1, "slot must be returned");

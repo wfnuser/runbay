@@ -11,6 +11,10 @@ pub enum CowMethod {
     ApfsCpC,
     LinuxFicloneIoctl,
     LinuxCpReflink,
+    #[serde(rename = "linux_overlayfs")]
+    LinuxOverlay,
+    #[serde(rename = "linux_fuse_overlayfs")]
+    LinuxFuseOverlay,
     FullCopyFallback,
 }
 
@@ -21,6 +25,8 @@ impl CowMethod {
             CowMethod::ApfsCpC => "apfs_cp_c",
             CowMethod::LinuxFicloneIoctl => "linux_ficlone_ioctl",
             CowMethod::LinuxCpReflink => "linux_cp_reflink",
+            CowMethod::LinuxOverlay => "linux_overlayfs",
+            CowMethod::LinuxFuseOverlay => "linux_fuse_overlayfs",
             CowMethod::FullCopyFallback => "full_copy_fallback",
         }
     }
@@ -51,74 +57,25 @@ fn try_apfs_clonefile(_src: &Path, _dst: &Path) -> bool {
     false
 }
 
-/// Linux FICLONE ioctl (`_IOW(0x94, 9, int)`) for O(1) CoW reflink cloning on Btrfs/XFS/bcachefs.
+/// Clone file extents with FICLONE. Building the directory tree still visits every entry.
 #[cfg(target_os = "linux")]
 fn try_linux_ficlone_tree(src: &Path, dst: &Path) -> bool {
     use std::os::unix::io::AsRawFd;
     const FICLONE: libc::c_ulong = 0x4004_9409;
-
-    if fs::create_dir_all(dst).is_err() {
-        return false;
-    }
-    let mut cloned_any_file = false;
-    for entry in WalkDir::new(src).follow_links(false) {
-        let Ok(entry) = entry else {
-            let _ = fs::remove_dir_all(dst);
-            return false;
-        };
-        let Ok(rel) = entry.path().strip_prefix(src) else {
-            let _ = fs::remove_dir_all(dst);
-            return false;
-        };
-        if rel.as_os_str().is_empty() {
-            continue;
+    let result = copy_tree_with(src, dst, |source, target| {
+        let source = fs::File::open(source)?;
+        let target = fs::File::create(target)?;
+        // SAFETY: both FDs remain valid for the duration of the ioctl.
+        if unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
-        let target = dst.join(rel);
-        let ft = entry.file_type();
-        if ft.is_dir() {
-            if fs::create_dir_all(&target).is_err() {
-                let _ = fs::remove_dir_all(dst);
-                return false;
-            }
-        } else if ft.is_file() {
-            if let Some(parent) = target.parent() {
-                if fs::create_dir_all(parent).is_err() {
-                    let _ = fs::remove_dir_all(dst);
-                    return false;
-                }
-            }
-            let Ok(src_f) = fs::File::open(entry.path()) else {
-                let _ = fs::remove_dir_all(dst);
-                return false;
-            };
-            let Ok(dst_f) = fs::File::create(&target) else {
-                let _ = fs::remove_dir_all(dst);
-                return false;
-            };
-            // SAFETY: valid open file descriptors passed to Linux FICLONE ioctl.
-            let rc = unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE, src_f.as_raw_fd()) };
-            if rc != 0 {
-                // Underlying FS (e.g. ext4/tmpfs) does not support reflinks; fall back cleanly.
-                let _ = fs::remove_dir_all(dst);
-                return false;
-            }
-            cloned_any_file = true;
-        } else if ft.is_symlink() {
-            let Ok(link_target) = fs::read_link(entry.path()) else {
-                let _ = fs::remove_dir_all(dst);
-                return false;
-            };
-            if std::os::unix::fs::symlink(link_target, &target).is_err() {
-                let _ = fs::remove_dir_all(dst);
-                return false;
-            }
-        }
+        target.set_permissions(source.metadata()?.permissions())?;
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = crate::branch::remove_tree(dst);
     }
-    cloned_any_file
-        || !src
-            .read_dir()
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(false)
+    result.is_ok()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -171,33 +128,35 @@ pub fn is_indexable_markdown(canonical_rel: &str) -> bool {
 
 /// Recursively copy a directory tree (used as fallback and for full-copy baseline measurements).
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() {
-        fs::remove_dir_all(dst)
-            .with_context(|| format!("failed to remove existing dst {}", dst.display()))?;
-    }
-    fs::create_dir_all(dst).with_context(|| format!("failed to create dst {}", dst.display()))?;
+    crate::branch::remove_tree(dst)?;
+    copy_tree_with(src, dst, |source, target| {
+        fs::copy(source, target)?;
+        Ok(())
+    })
+}
+
+fn copy_tree_with(
+    src: &Path,
+    dst: &Path,
+    copy_file: impl Fn(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    let mut dir_modes = Vec::new();
     for entry in WalkDir::new(src).follow_links(false) {
         let entry = entry?;
-        let rel = entry.path().strip_prefix(src)?;
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let target = dst.join(rel);
+        let target = dst.join(entry.path().strip_prefix(src)?);
         let ft = entry.file_type();
         if ft.is_dir() {
             fs::create_dir_all(&target)?;
+            dir_modes.push((target, entry.metadata()?.permissions()));
         } else if ft.is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(entry.path(), &target)?;
+            copy_file(entry.path(), &target)?;
         } else if ft.is_symlink() {
-            #[cfg(unix)]
-            {
-                let link_target = fs::read_link(entry.path())?;
-                std::os::unix::fs::symlink(link_target, &target)?;
-            }
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, target)?;
         }
+    }
+    // Apply a read-only directory's mode only after its children have been created.
+    for (dir, mode) in dir_modes.into_iter().rev() {
+        fs::set_permissions(dir, mode)?;
     }
     Ok(())
 }
@@ -206,7 +165,7 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 /// falling back gracefully to OS reflink `cp` or recursive copy.
 pub fn cow_clone_tree(src: &Path, dst: &Path) -> Result<CowMethod> {
     if dst.exists() {
-        fs::remove_dir_all(dst)
+        crate::branch::remove_tree(dst)
             .with_context(|| format!("failed to clear existing clone target {}", dst.display()))?;
     }
     if let Some(parent) = dst.parent() {
@@ -237,6 +196,11 @@ pub fn cow_clone_tree(src: &Path, dst: &Path) -> Result<CowMethod> {
 
     #[cfg(target_os = "linux")]
     {
+        if crate::branch::linux::overlay_candidate(src) {
+            // FICLONE already failed. GNU cp would repeat the same failing ioctl for every file.
+            copy_dir_recursive(src, dst)?;
+            return Ok(CowMethod::FullCopyFallback);
+        }
         let status = std::process::Command::new("cp")
             .args(["-a", "--reflink=always"])
             .arg(src)
