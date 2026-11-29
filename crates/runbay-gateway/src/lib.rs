@@ -669,18 +669,15 @@ async fn handle_request(
                 if let Some(dstr) = line.strip_prefix("data:").map(str::trim) {
                     if !dstr.is_empty() && dstr != "[DONE]" {
                         if let Ok(ch) = serde_json::from_str::<serde_json::Value>(dstr) {
-                            if let Some(u) = ch.get("usage") {
-                                if let Some(v) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
-                                    prompt_tokens = v;
-                                }
-                                if let Some(v) = u.get("completion_tokens").and_then(|x| x.as_u64())
-                                {
-                                    completion_tokens = v;
-                                }
-                                let ct = cached_tokens_from_usage(u);
-                                if ct > 0 {
-                                    cached_tokens = ct;
-                                }
+                            let obs = usage_from_payload(&ch);
+                            if let Some(v) = obs.prompt {
+                                prompt_tokens = v;
+                            }
+                            if let Some(v) = obs.completion {
+                                completion_tokens = v;
+                            }
+                            if let Some(v) = obs.cached.filter(|&v| v > 0) {
+                                cached_tokens = v;
                             }
                             if spec_tool.is_none() {
                                 if let Some(fn_name) = extract_first_tool_name(&ch) {
@@ -772,20 +769,73 @@ fn cached_tokens_from_usage(u: &serde_json::Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// Token usage carried by one response body or one SSE `data:` payload.
+/// `prompt` is the whole prompt size and `cached` the part served from the
+/// provider's prompt cache, whatever the wire dialect calls them.
+#[derive(Debug, Default, PartialEq)]
+struct UsageObs {
+    prompt: Option<u64>,
+    cached: Option<u64>,
+    completion: Option<u64>,
+}
+
+fn usage_from_payload(j: &serde_json::Value) -> UsageObs {
+    // Responses API `response.completed` and Anthropic `message_start` events
+    // nest usage one level down; everything else carries it at the top.
+    let usage = [
+        j.get("usage"),
+        j.get("response").and_then(|r| r.get("usage")),
+        j.get("message").and_then(|m| m.get("usage")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|u| u.is_object());
+    let Some(u) = usage else {
+        return UsageObs::default();
+    };
+    let n = |k: &str| u.get(k).and_then(|v| v.as_u64());
+
+    if let Some(prompt) = n("prompt_tokens") {
+        // OpenAI Chat Completions and DeepSeek.
+        return UsageObs {
+            prompt: Some(prompt),
+            cached: Some(cached_tokens_from_usage(u)),
+            completion: n("completion_tokens"),
+        };
+    }
+    let cache_read = n("cache_read_input_tokens");
+    let cache_write = n("cache_creation_input_tokens");
+    if cache_read.is_some() || cache_write.is_some() {
+        // Anthropic Messages: `input_tokens` excludes both cache segments.
+        let read = cache_read.unwrap_or(0);
+        return UsageObs {
+            prompt: n("input_tokens").map(|i| i + read + cache_write.unwrap_or(0)),
+            cached: Some(read),
+            completion: n("output_tokens"),
+        };
+    }
+    // OpenAI Responses API (`input_tokens` already includes cached tokens), or an
+    // Anthropic `message_delta` that only updates `output_tokens`.
+    UsageObs {
+        prompt: n("input_tokens"),
+        cached: u
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(|v| v.as_u64()),
+        completion: n("output_tokens"),
+    }
+}
+
 fn extract_usage_from_json(bytes: &[u8]) -> (u64, u64, u64) {
     let Ok(j) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return (0, 0, 0);
     };
-    let Some(u) = j.get("usage") else {
-        return (0, 0, 0);
-    };
-    let pt = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-    let cmp = u
-        .get("completion_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let ct = cached_tokens_from_usage(u);
-    (pt, ct, cmp)
+    let obs = usage_from_payload(&j);
+    (
+        obs.prompt.unwrap_or(0),
+        obs.cached.unwrap_or(0),
+        obs.completion.unwrap_or(0),
+    )
 }
 
 fn extract_first_tool_name(ch: &serde_json::Value) -> Option<String> {
@@ -1036,7 +1086,9 @@ mod tests {
                         Response::builder()
                             .header("content-type", "text/event-stream")
                             .body(Full::new(Bytes::from_static(
-                                b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":12,\"cache_creation_input_tokens\":188,\"cache_read_input_tokens\":3800,\"output_tokens\":1}}}\n\n\
+                                  event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n\
+                                  event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
                             )))
                             .unwrap(),
                     )
@@ -1068,6 +1120,13 @@ mod tests {
         assert!(
             body.get("stream_options").is_none(),
             "OpenAI fields must not corrupt Anthropic requests"
+        );
+        // Scheduler telemetry must see Anthropic stream usage, not zeros.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let rec = &gateway.stats().calls[0];
+        assert_eq!(
+            (rec.prompt_tokens, rec.cached_tokens, rec.completion_tokens),
+            (4000, 3800, 9)
         );
         gateway.revoke_run_token(&token);
         let revoked = client
@@ -1122,6 +1181,51 @@ mod tests {
         assert_eq!(
             extract_usage_from_json(cold.to_string().as_bytes()),
             (100, 0, 4)
+        );
+    }
+
+    #[test]
+    fn test_usage_from_responses_and_anthropic_dialects() {
+        let obs = |v: serde_json::Value| usage_from_payload(&v);
+        let full = |prompt, cached, completion| UsageObs {
+            prompt: Some(prompt),
+            cached: Some(cached),
+            completion: Some(completion),
+        };
+        // OpenAI Responses API (codex): body and `response.completed` event.
+        let responses_usage = serde_json::json!({"input_tokens": 4000, "output_tokens": 8,
+            "input_tokens_details": {"cached_tokens": 3800}});
+        assert_eq!(
+            obs(serde_json::json!({"usage": responses_usage})),
+            full(4000, 3800, 8)
+        );
+        assert_eq!(
+            obs(serde_json::json!({"type": "response.completed",
+                "response": {"usage": responses_usage}})),
+            full(4000, 3800, 8)
+        );
+        assert_eq!(
+            obs(serde_json::json!({"type": "response.created", "response": {"usage": null}})),
+            UsageObs::default()
+        );
+        // Anthropic Messages (claude, pi): cache segments are added to input_tokens.
+        let anthropic_usage = serde_json::json!({"input_tokens": 12, "output_tokens": 9,
+            "cache_creation_input_tokens": 188, "cache_read_input_tokens": 3800});
+        assert_eq!(
+            obs(serde_json::json!({"usage": anthropic_usage})),
+            full(4000, 3800, 9)
+        );
+        assert_eq!(
+            obs(serde_json::json!({"type": "message_start",
+                "message": {"usage": anthropic_usage}})),
+            full(4000, 3800, 9)
+        );
+        assert_eq!(
+            obs(serde_json::json!({"type": "message_delta", "usage": {"output_tokens": 21}})),
+            UsageObs {
+                completion: Some(21),
+                ..Default::default()
+            }
         );
     }
 
