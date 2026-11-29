@@ -1628,18 +1628,50 @@ pub fn write_control_token_file(state_dir: &Path, token: &str) -> Result<PathBuf
     let dir = state_dir.join("control");
     fs::create_dir_all(&dir)?;
     let path = dir.join("control.token");
-    fs::write(&path, format!("{token}\n"))?;
+    // Create the file private from its first byte and rename it over any old
+    // copy: writing first and chmod-ing after left the token briefly readable
+    // by other local users under a permissive umask.
+    let tmp = dir.join(format!(".control.token.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts.open(&tmp)?;
+    std::io::Write::write_all(&mut file, format!("{token}\n").as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&tmp, &path)?;
     Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn control_token_file_is_private_and_replaces_old_copies() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let old = tmp.path().join("control/control.token");
+        fs::create_dir_all(old.parent().unwrap())?;
+        fs::write(&old, "stale\n")?;
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o644))?;
+
+        let path = write_control_token_file(tmp.path(), "rb_ctl_secret")?;
+        assert_eq!(path, old);
+        assert_eq!(fs::read_to_string(&path)?, "rb_ctl_secret\n");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name() != "control.token")
+            .collect();
+        assert!(leftovers.is_empty(), "temporary token file left behind");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn delete_timeout_preserves_workspace_for_retry() -> Result<()> {
