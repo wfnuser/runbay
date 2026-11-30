@@ -14,7 +14,7 @@ import time
 import tempfile
 
 _helpers = importlib.util.spec_from_file_location(
-    "sharing_helpers", Path(__file__).with_name("shared_tools_bench.py"))
+    "bench_helpers", Path(__file__).with_name("bench_helpers.py"))
 common = importlib.util.module_from_spec(_helpers)
 _helpers.loader.exec_module(common)
 

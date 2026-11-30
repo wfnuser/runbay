@@ -39,154 +39,6 @@ target/release/beta-bench \
   --out beta-bench/artifacts/beta_bench_results.json
 ```
 
-## Standalone tsserver sharing smoke benchmark (Linux)
-
-`shared_tools_bench.py` compares **N independent TypeScript language-service
-processes** with **one process serving N logical clients**. It does not use a
-RunBay native shared-tool proxy, an agent adapter, or OS sandboxing. The generated
-projects are small, read-only query fixtures with no default library, not a real
-monorepo or an agent-density experiment. Default smoke runs 1 and 2 clients; any
-positive `--clients` list (e.g. `1 2 4 8`) is supported for scaling checks
-(`--version-study` still requires 2 clients).
-
-Requirements: Python 3.10+, Node, Linux procfs with readable `smaps_rollup`, and a
-locally installed TypeScript package (`lib/tsserver.js`; development target:
-TypeScript 5.9.3). The benchmark never installs dependencies or calls model APIs.
-Automatic typing acquisition is disabled, and each service gets a private HOME
-and temporary directory. It does not edit system configuration or use GPUs.
-
-From the repository root, set `TSSERVER_JS` to your pinned package entry point,
-`RESULT_DIR` to a **new** directory under your own log/results folder, and
-`BENCH_CPUS` to two permitted logical CPU IDs (e.g. `0,1`). The smoke configuration is:
-
-```bash
-taskset -c "$BENCH_CPUS" nice -n 10 timeout --signal=TERM --kill-after=5s 50s python3 -I -B beta-bench/shared_tools_bench.py --tsserver "$TSSERVER_JS" --out-dir "$RESULT_DIR" --clients 1 2 --repeats 3 --rounds 20 --timeout 5 --case-timeout 15 --sample-interval 0.05
-```
-
-On shared hosts, invoke it with your approved CPU affinity and a reduced process
-priority. The services inherit these settings. Each Node process uses a 128 MiB
-V8 old-space cap; this is **not** a total-process or group memory limit. There is
-no cgroup hard limit. This command is for bounded smoke validation, not finding
-an OOM limit. `--timeout` bounds protocol requests; `--case-timeout` bounds each
-case and the separate isolation check before cancellation triggers bounded cleanup.
-Ctrl-C/SIGTERM attempt cleanup of owned process groups. Escaping process groups or a forcibly
-killed coordinator require external supervision; this is not an OS boundary.
-
-Both modes use the same project paths, input contents, query sequence and number
-of requests per client. All clients reach a gate before the measured warm phase.
-The reported peak in-flight count includes server-side queueing: it does not mean
-parallel execution inside a single tsserver. Trials alternate mode order.
-
-Measurements:
-
-- Protocol-ready time: process spawn through a successful `configure` response.
-- First-load time per service: `open` through the first verified `quickinfo`;
-  this includes project loading. All-services-loaded wall time also includes startup.
-- Warm P50/P95 (nearest-rank, matching the Rust beta-bench convention), completed
-  requests and throughput. One query per client is used as unmeasured warmup.
-- Sampled PSS/RSS sums of service process groups, plus the separately labeled
-  Python driver. Peaks are maxima of sample totals, not sums of individual peaks.
-  Sampling starts after protocol readiness, so earliest startup peaks are excluded;
-  the sample interval and forced phase samples are recorded. Sampling overhead is
-  included in wall time. Missing memory data invalidates the case instead of
-  becoming zero. RSS double-counts shared pages; PSS excludes unmapped page cache.
-- Exact normalized response equality within each case and between paired modes.
-  A separate A/B/A same-filename, different-project check verifies the selected
-  tsconfig and workspace-specific import-alias results. Fixture hashes must remain unchanged. This does
-  not establish sandbox isolation or concurrent editing/branch isolation.
-
-This comparison measures **process reuse for the same project**. First load includes
-project initialization; the warm phase times only `quickinfo`. Their difference is
-not a measurement of cross-client cache reuse. No internal hit counter is collected,
-so `cache_hit_rate` stays null.
-`agent_density_gain` also stays null. A single shared instance can save memory
-while serializing work and worsening latency; report the tradeoff without
-promising a speedup or attributing it to RunBay.
-
-`results.json` identifies the exact runner by `benchmark_sha256`; `runbay_commit` is
-only the checkout baseline (null without Git). It also records configuration, tool
-versions, host, per-trial results, correctness and cleanup. Query samples are buffered
-and serialized after timing, including completed queries on ordinary failure. Each case retains `memory.jsonl`, `queries.jsonl`,
-service PID metadata and stderr logs. Failed or interrupted cases retain partial
-output. Previous output directories are rejected. Comparison should use repeated
-trials rather than a single sample; generated fixtures and private service files
-remain in the output directory for inspection.
-
-### Opt-in project version study
-
-`--version-study` selects two logical clients and runs G0/G1/G2 instead of the
-normal 1/2-client matrix. Omit `--clients` or explicitly use `--clients 2`; other
-explicit values are rejected before startup. Use a fresh `RESULT_DIR`. Run three trials in rotating
-group order, with the same small configured project and 20 repeated queries per
-client per phase:
-
-```bash
-taskset -c "$BENCH_CPUS" nice -n 10 timeout --signal=TERM --kill-after=5s 50s python3 -I -B beta-bench/shared_tools_bench.py --tsserver "$TSSERVER_JS" --out-dir "$RESULT_DIR" --version-study --repeats 3 --rounds 20 --timeout 5 --case-timeout 15 --sample-interval 0.05
-```
-
-| Group | Service setup | Query sequence |
-| --- | --- | --- |
-| G0 | Two independent services load the same V0 project | A's first query, B's first query, 40 repeated V0 queries |
-| G1 | One service loads V0 once and serves both clients | Same two first queries and 40 repeated V0 queries |
-| G2 | Same setup as G1, then one in-memory dependency edit | Same V0 sequence, first V1 query after the edit acknowledgement, then 40 repeated V1 queries |
-
-First-query latency is measured at the client from request to response. A pending
-`open` can still be loading the project when the request is sent, so this metric
-can overlap with first-load time. In G0 B uses a fresh service; in G1 B uses the
-service that already answered A. This compares cold versus resident project
-state, not isolated query execution or internal cache hits.
-
-G2 uses native tsserver `updateOpen`, not LSP `didChange` or a filesystem watcher.
-It edits an already-open dependency without changing the files on disk. There
-are no outstanding V0 queries when the edit is sent. Record edit-to-ACK and
-edit-to-first-query timing along with the first response and the V1 repeated
-query samples. An old first response fails immediately; the harness never polls
-until the answer changes. Memory samples retain their phase labels. This checks
-freshness for a single explicit edit, not Git revision switching, multi-version
-isolation, or a native RunBay proxy. No cache-hit rate is reported.
-
-### Example results
-
-Linux x86-64, Node 24.14.1, TypeScript 5.9.3; runner SHA-256
-`9401dfd77eb67adfeea5ddc71845651ac97daa91bfc5858b6a7120a556a9f519`.
-All 14 tests, 12 default smoke cases and 9 version-study cases passed. All 118
-memory samples were complete and none of the 29 benchmark service groups
-(including the two isolation checks) remained live. The tables show medians of
-three trials. PSS/RSS are sampled service-group peaks across each case; first
-load uses the slowest service in each trial.
-
-| Clients | Mode | PSS / RSS (MiB) | First load (ms) | Warm P50 / P95 (ms) | Queries/s |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Independent | 96.38 / 100.11 | 50.41 | 0.455 / 9.372 | 740 |
-| 1 | Shared | 96.46 / 100.16 | 50.09 | 0.428 / 5.508 | 785 |
-| 2 | Independent | 145.94 / 189.78 | 62.42 | 0.544 / 1.169 | 2955 |
-| 2 | Shared | 96.45 / 100.16 | 50.67 | 0.672 / 4.013 | 1277 |
-
-| Group | PSS / RSS (MiB) | First load (ms) | B's first client-observed response (ms) | V0 warm P50 / P95 (ms) | V0 queries/s |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| G0 | 151.69 / 200.41 | 50.15 | 49.365 | 0.631 / 6.001 | 1277 |
-| G1 | 96.50 / 100.21 | 51.42 | 1.957 | 0.631 / 5.076 | 1509 |
-| G2 | 97.21 / 100.90 | 50.72 | 1.732 | 0.638 / 3.323 | 1974 |
-
-All three G2 trials returned V1 on the first query after ACK, without retry.
-Median edit-to-ACK, first post-ACK query, and edit-to-verified-V1 times were
-0.719, 3.004, and 3.715 ms, respectively. Repeated V1 queries had a median trial
-P50/P95 of 0.603/5.359 ms. G1 reduced sampled PSS and B received its first
-response sooner on this fixture; the latter includes any pending load in G0.
-Even the single-client smoke timings differ despite identical topology.
-These short runs do not establish a stable speedup or cache-hit rate.
-
-Run the tests with the same pinned tool path exported as `TSSERVER_JS`. Set
-`BENCH_TMPDIR` to an existing writable personal temporary directory; tests require
-an explicit `TMPDIR` rather than silently writing to the system temporary folder.
-Without `TSSERVER_JS`, the real workspace-isolation and update tests are
-explicitly skipped; local regressions still cover protocol handling, timeouts,
-cleanup, sampling, query-count parity, and rejection of a stale first response:
-
-```bash
-TMPDIR="$BENCH_TMPDIR" python3 -I -B beta-bench/tests/test_shared_tools_bench.py
-```
-
 ## Standalone local sccache benchmark (Linux)
 
 `build_cache_bench.py` compares two **serial** logical workers using private
@@ -273,32 +125,17 @@ TMPDIR="$BENCH_TMPDIR" python3 -I -B beta-bench/tests/test_build_cache_bench.py
 ### Independent Linux reproduction & committed artifacts
 
 Sanitized raw JSON outputs from an independent Linux x86-64 reproduction (kernel 5.15,
-2 pinned CPUs via `taskset -c 0,1 nice -n 10`, Python 3.10.12, Node 22.14.0,
-TypeScript 5.9.3, `sccache 0.10.0`, `rustc 1.85.0`) are committed under
-`beta-bench/artifacts/shared_tools/`:
-
-- `tsserver_smoke.json` (runner SHA-256 `2b33536cf921dfc2...`, 12/12 passed):
-  2-client median service PSS **145.13 → 93.19 MiB (−35.8%)**, RSS **193.19 → 96.67 MiB**.
-- `tsserver_version_study.json` (9/9 passed):
-  G0 → G1 PSS **145.21 → 93.32 MiB**, B's first response **72.93 → 2.02 ms**;
-  G2 returned `V1` on the first query in 3/3 trials (median edit-to-V1 **3.81 ms**).
-- `tsserver_scaling_1_to_8.json` (24/24 passed; medians of 3 trials under 2 pinned CPUs):
-
-| Clients | Independent PSS (MiB) | Shared PSS (MiB) | PSS Saving | Independent RSS / Shared RSS (MiB) | Warm P95 Ind / Shared (ms) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 93.20 | 93.01 | −0.2% (1.00×) | 96.6 / 96.5 | 1.87 / 1.25 |
-| 2 | 145.35 | 93.26 | −35.8% (1.56×) | 193.5 / 96.7 | 10.30 / 3.93 |
-| 4 | 249.60 | 93.56 | −62.5% (2.67×) | 386.9 / 96.9 | 20.01 / 4.49 |
-| 8 | 456.88 | 93.73 | −79.5% (4.87×) | 773.0 / 97.1 | 42.03 / 5.56 |
+2 pinned CPUs via `taskset -c 0,1 nice -n 10`, Python 3.10.12, `sccache 0.10.0`, `rustc 1.85.0`)
+are committed under `beta-bench/artifacts/shared_tools/`:
 
 - `sccache_serial_rustc185.json` (runner SHA-256 `952a62a29252331b...`, 9/9 trials & 39/39 checker runs passed on `rustc 1.85.0`):
   G0 → G1 second-worker first build hit rate **0% → 100%**, median wall time
   **257.27 → 78.48 ms (−69.5%)**, cache disk **16 → 8 KiB**; G2 edited build hit **50%**
   (`102.12 ms`, unmodified library reused, edited library rebuilt and verified `17 43`).
-  All 24 Python regression tests (`15` tsserver including 2 real `tsserver` tests + `9` sccache) passed on the same host with zero residual processes.
+  All 9 `sccache` Python regression tests passed on the same host with zero residual processes.
 
-> Caveat: The 1–8 client scaling sweep runs the same small read-only fixture under 2 pinned
-> logical CPUs (where 8 independent Node processes contend for CPU, inflating independent P95).
-> On large compute-heavy workspaces with abundant cores, a single shared `tsserver` still
-> serializes CPU work; and cross-branch `sccache` sharing across separate RunBay CoW directories
-> requires path remapping (`SCCACHE_BASEDIR` / `--remap-path-prefix`), tracked separately.
+> Caveat: Cross-branch `sccache` sharing across separate RunBay CoW directories requires path
+> remapping (`SCCACHE_BASEDIR` / `--remap-path-prefix` or canonical in-sandbox `/workspace` mounts),
+> tracked separately in GitHub Issue #14. For broader heavy-tool / LSP sharing design trade-offs
+> across diverged CoW branches (and why the standalone read-only `tsserver` benchmark was removed),
+> see Issue #16.
