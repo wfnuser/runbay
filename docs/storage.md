@@ -38,6 +38,18 @@ Each worker starts at a barrier and calls the public fork API on one store. All 
 
 The ext4 path creates empty layers regardless of base file count. Concurrent requests still contend on the store lock and pay for individual mounts. APFS cloning and per-file Btrfs/XFS reflinks share data blocks while creating directory entries. Separate smoke tests also checked kernel OverlayFS in a mapped user/mount namespace and FUSE on tmpfs. [Backend records](../beta-bench/artifacts/storage/backend-smoke.jsonl)
 
+### How does `git worktree` compare on the same APFS host?
+
+Using the identical eight-byte `d{i // 256}/f{i}` fixture committed into a local Git repository (`git 2.55.0`) on the same Apple M5 APFS host, `git worktree add --detach` must still unpack and materialize every working-tree file into fresh private inodes (`unique_inodes == workers`, `same_inode_as_base == false`). Under barrier-synchronized concurrent calls, Git can also hit transient `.git/worktrees/*/commondir` scan races (`git_race_retries` recorded transparently). [Worktree APFS records](../beta-bench/artifacts/storage/worktree-apfs.jsonl)
+
+| Files | Single-worker median (ms) | 8 concurrent wall (ms) | 32 concurrent wall (ms) | Unique inodes / base shared |
+| ---: | ---: | ---: | ---: | --- |
+| 1,000 | 87.8 | 408.2 | 1,692.4 | N/N · 0 shared |
+| 10,000 | 556.9 | 3,856.9 | 15,837.3 | N/N · 0 shared |
+| 50,000 | 4,942.9 | 18,285.9 | — (4w: 6,348.1) | N/N · 0 shared |
+
+At 50,000 files and 8 concurrent workers on the same APFS host, `git worktree` takes **18.3 s** (6.2× slower than same-host `APFS clonefile` at 2.96 s, and 482× slower than Linux `ext4` rootless `fuse-overlayfs` at 37.9 ms) while sharing zero inodes with the base tree or siblings.
+
 ### How much resident memory do hardlinks share?
 
 Concurrent bubblewrap processes read and touch every page of a 4 MiB file, then keep their mappings resident until every process has sampled procfs. The private case writes separate files. The shared case materializes the same L0 content hash into every sandbox. PSS apportions a shared page across its mappings. RSS counts the entire mapping in each process. The small shortfall from 4 MiB in summed shared PSS reflects per-process KiB rounding. [Memory samples](../beta-bench/artifacts/storage/memory.jsonl)
@@ -92,5 +104,6 @@ On macOS, set `APFS_DIR` to a writable directory on APFS. The repository's daemo
 for files in 1000 10000 50000; do
   "$study" fork "$APFS_DIR" "$files" 4,8,16,32
 done
+python3 -B scripts/bench/worktree_bench.py --filesystem APFS
 cargo test --workspace --locked queued_run_keeps_its_external_workspace_revision
 ```
